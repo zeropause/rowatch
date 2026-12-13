@@ -1,0 +1,2 @@
+# Enforce LF line endings for shell scripts (Android/Termux/Magisk)
+*.sh text eol=lf

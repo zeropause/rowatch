@@ -99,26 +99,20 @@ log "Launching $RUN_SCRIPT in clean Termux environment..."
 
 # 6. Launch supervisor in clean Termux environment
 # Secrets are loaded from $ROWATCH_DIR/.env by python-dotenv at runtime.
-if [ -n "$TERMUX_UID" ] && command -v su >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-    # Run with clean Termux environment; keep root capability via su inside rowatch
-    env -i \
-        HOME="$TERMUX_HOME" \
-        PREFIX="$TERMUX_PREFIX" \
-        PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
-        TMPDIR="$TERMUX_PREFIX/tmp" \
-        LANG="C.UTF-8" \
-        ROWATCH_DIR="$ROWATCH_DIR" \
-        "$TERMUX_PREFIX/bin/bash" "$RUN_SCRIPT" >> "$DEBUG_LOG" 2>&1 &
-else
-    env -i \
-        HOME="$TERMUX_HOME" \
-        PREFIX="$TERMUX_PREFIX" \
-        PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
-        TMPDIR="$TERMUX_PREFIX/tmp" \
-        LANG="C.UTF-8" \
-        ROWATCH_DIR="$ROWATCH_DIR" \
-        sh "$RUN_SCRIPT" >> "$DEBUG_LOG" 2>&1 &
+BASH_BIN="$TERMUX_PREFIX/bin/bash"
+if [ ! -x "$BASH_BIN" ]; then
+    BASH_BIN="$(command -v bash 2>/dev/null || echo /system/bin/sh)"
 fi
+
+nohup env -i \
+    HOME="$TERMUX_HOME" \
+    PREFIX="$TERMUX_PREFIX" \
+    PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
+    LD_LIBRARY_PATH="$TERMUX_PREFIX/lib" \
+    TMPDIR="$TERMUX_PREFIX/tmp" \
+    LANG="C.UTF-8" \
+    ROWATCH_DIR="$ROWATCH_DIR" \
+    "$BASH_BIN" "$RUN_SCRIPT" >> "$DEBUG_LOG" 2>&1 &
 
 SUPERVISOR_PID=$!
 log "RoWatch supervisor launched with PID=$SUPERVISOR_PID."

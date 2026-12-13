@@ -17,6 +17,7 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROWATCH_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+VENV_DIR="$ROWATCH_DIR/.venv"
 MAGISK_SERVICE_DIR="/data/adb/service.d"
 MAGISK_SERVICE_TARGET="$MAGISK_SERVICE_DIR/99_rowatch.sh"
 
@@ -49,17 +50,17 @@ else
 fi
 
 # 3. Create virtual environment and install dependencies
-if [ ! -d "$ROWATCH_DIR/.venv" ]; then
-    info "Creating Python virtual environment at $ROWATCH_DIR/.venv..."
-    "$PYTHON_CMD" -m venv "$ROWATCH_DIR/.venv"
+if [ ! -d "$VENV_DIR" ]; then
+    info "Creating Python virtual environment at $VENV_DIR..."
+    "$PYTHON_CMD" -m venv "$VENV_DIR"
     ok "Virtual environment created."
 else
-    info "Virtual environment already exists at $ROWATCH_DIR/.venv."
+    info "Virtual environment already exists at $VENV_DIR."
 fi
 
 info "Installing Python dependencies from requirements.txt..."
-"$ROWATCH_DIR/.venv/bin/pip" install --upgrade pip
-"$ROWATCH_DIR/.venv/bin/pip" install -r "$ROWATCH_DIR/requirements.txt"
+"$VENV_DIR/bin/pip" install --upgrade pip
+"$VENV_DIR/bin/pip" install -r "$ROWATCH_DIR/requirements.txt"
 ok "Python dependencies installed."
 
 # 4. Initialize config.json and .env from templates if missing
@@ -131,6 +132,6 @@ esac
 printf '\n'
 ok "RoWatch installation complete!"
 info "Next steps:"
-printf '  1. Edit %s/.env and set DISCORD_BOT_TOKEN (and optional DISCORD_CHANNEL_ID)\n' "$ROWATCH_DIR"
-printf '  2. Edit %s/config.json with your cloned Roblox packages & private server URL\n' "$ROWATCH_DIR"
-printf '  3. Test run: bash %s/scripts/run_rowatch.sh\n' "$ROWATCH_DIR"
+printf '  1. Re-run setup anytime: %s/bin/python -m rowatch.main --setup\n' "$VENV_DIR"
+printf '  2. Or edit %s/.env & %s/config.json manually\n' "$ROWATCH_DIR" "$ROWATCH_DIR"
+printf '  3. Start RoWatch: bash %s/scripts/run_rowatch.sh\n' "$ROWATCH_DIR"

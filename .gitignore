@@ -9,6 +9,7 @@ logs/
 *.log
 rowatch_state.json
 rowatch.pid
+supervisor.pid
 rowatch.lock
 
 # Python caches & virtual environments

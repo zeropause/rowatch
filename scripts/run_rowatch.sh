@@ -10,7 +10,7 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROWATCH_DIR="${ROWATCH_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-PID_FILE="$ROWATCH_DIR/rowatch.pid"
+PID_FILE="$ROWATCH_DIR/supervisor.pid"
 LOG_DIR="$ROWATCH_DIR/logs"
 SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
 MAX_LOG_BYTES=5242880 # 5 MB

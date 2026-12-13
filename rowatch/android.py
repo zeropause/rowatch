@@ -6,7 +6,9 @@ import asyncio
 import logging
 import os
 import shlex
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -275,37 +277,63 @@ class AndroidController:
         # Make readable by Termux user if needed
         await self.run_root(f"chmod 644 {q_path}", timeout=5.0)
 
-        # Validate 8-byte PNG magic header
+        # Validate 8-byte PNG magic header and ensure Termux can read the file
+        final_path = shot_path
         is_valid = False
         try:
             with open(shot_path, "rb") as fh:
                 header = fh.read(8)
                 is_valid = header == _PNG_MAGIC
         except OSError as exc:
-            logger.debug("Could not read screenshot directly (%s); checking via root", exc)
-            rc_h, out_h, _ = await self.run_root(
-                f"od -An -tx1 -N8 {q_path}", timeout=5.0
+            logger.debug(
+                "Could not read screenshot directly (%s); copying to temp via root",
+                exc,
             )
-            if rc_h == 0:
-                hex_bytes = "".join(out_h.lower().split())
-                is_valid = hex_bytes == "89504e470d0a1a0a"
+            tmp_shot = os.path.join(
+                tempfile.gettempdir(), f"rowatch_shot_{uuid.uuid4().hex}.png"
+            )
+            q_tmp = shlex.quote(tmp_shot)
+            rc_cp, _, _ = await self.run_root(
+                f"cp {q_path} {q_tmp} && chmod 644 {q_tmp}", timeout=10.0
+            )
+            if rc_cp == 0:
+                try:
+                    with open(tmp_shot, "rb") as fh:
+                        header = fh.read(8)
+                        is_valid = header == _PNG_MAGIC
+                    if is_valid:
+                        final_path = tmp_shot
+                    else:
+                        os.unlink(tmp_shot)
+                except OSError:
+                    is_valid = False
 
         if not is_valid:
             logger.warning("Captured screenshot failed PNG header check: %s", shot_path)
             await self.run_root(f"rm -f {q_path}", timeout=5.0)
             return None
 
-        return shot_path
+        return final_path
+
+    async def _read_proc_or_root(self, path: str) -> Optional[str]:
+        """Read a /proc or /sys file directly, falling back to root cat on Android 10+ SELinux."""
+        text = await asyncio.to_thread(_read_text_file, path)
+        if text:
+            return text
+        rc, out, _ = await self.run_root(f"cat {shlex.quote(path)}", timeout=5.0)
+        if rc == 0 and out.strip():
+            return out
+        return None
 
     async def get_system_metrics(self) -> SystemMetrics:
         """Collect CPU%, memory usage, uptime, and optional battery/thermal temperature."""
         cpu_percent = 0.0
-        stat1 = await asyncio.to_thread(_read_text_file, "/proc/stat")
+        stat1 = await self._read_proc_or_root("/proc/stat")
         if stat1:
             sample1 = _parse_proc_stat_cpu(stat1)
             if sample1 is not None:
                 await asyncio.sleep(1.0)
-                stat2 = await asyncio.to_thread(_read_text_file, "/proc/stat")
+                stat2 = await self._read_proc_or_root("/proc/stat")
                 if stat2:
                     sample2 = _parse_proc_stat_cpu(stat2)
                     if sample2 is not None:
@@ -317,10 +345,10 @@ class AndroidController:
                                 1,
                             )
 
-        mem_text = await asyncio.to_thread(_read_text_file, "/proc/meminfo")
+        mem_text = await self._read_proc_or_root("/proc/meminfo")
         mem_used_gb, mem_total_gb = _parse_meminfo(mem_text) if mem_text else (0.0, 0.0)
 
-        uptime_text = await asyncio.to_thread(_read_text_file, "/proc/uptime")
+        uptime_text = await self._read_proc_or_root("/proc/uptime")
         uptime_hours = _parse_uptime_hours(uptime_text) if uptime_text else 0.0
 
         battery_temp_c = await self._read_temperature()
@@ -340,7 +368,7 @@ class AndroidController:
             "/sys/class/power_supply/bms/temp",
         ]
         for path in battery_paths:
-            raw = await asyncio.to_thread(_read_text_file, path)
+            raw = await self._read_proc_or_root(path)
             if raw:
                 try:
                     val = float(raw.strip())
@@ -349,8 +377,8 @@ class AndroidController:
                 except ValueError:
                     continue
 
-        thermal_raw = await asyncio.to_thread(
-            _read_text_file, "/sys/class/thermal/thermal_zone0/temp"
+        thermal_raw = await self._read_proc_or_root(
+            "/sys/class/thermal/thermal_zone0/temp"
         )
         if thermal_raw:
             try:
