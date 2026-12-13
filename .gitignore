@@ -1,0 +1,29 @@
+# Secrets & local runtime configuration
+.env
+.env.*
+!.env.example
+config.json
+
+# Runtime state, logs, and lockfiles
+logs/
+*.log
+rowatch_state.json
+rowatch.pid
+rowatch.lock
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

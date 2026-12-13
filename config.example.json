@@ -1,0 +1,38 @@
+{
+  "device_name": "REDFINGER-1",
+  "private_url": "https://www.roblox.com/share?code=4ed90d059d37794a8350bdb1f72b2b0d&type=Server", // add your custom game here
+  "log_dir": "logs",
+  "state_file": "rowatch_state.json",
+  "screenshot_dir": "/sdcard/.rowatch_shots",
+  "instances": [
+    {
+      "package": "com.roblox.client",
+      "label": "R1-VSP",
+      "user_id": null,
+      "cookie": null,
+      "expected_place_id": null,
+      "private_url": null
+    }
+  ],
+  "watchdog": {
+    "check_interval_sec": 30,
+    "fail_threshold": 3,
+    "post_launch_wait_sec": 18,
+    "launch_grace_period_sec": 60,
+    "cooldown_base_sec": 30,
+    "max_cooldown_sec": 300,
+    "max_uptime_sec": 0,
+    "use_presence_api": true,
+    "extract_cookies_from_root": true,
+    "hourly_snapshot_enabled": true,
+    "hourly_snapshot_interval_sec": 3600
+  },
+  "discord": {
+    "channel_id": 0,
+    "authorized_user_ids": [
+      123456789012345678
+    ],
+    "panel_update_interval_sec": 60,
+    "bot_name": "RoWatch"
+  }
+}
