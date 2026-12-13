@@ -11,8 +11,8 @@ import pytest
 from rowatch.android import AndroidController
 from rowatch.config import (
     AppConfig,
-    DiscordConfig,
     InstanceConfig,
+    TelegramConfig,
     WatchdogConfig,
     load_config,
 )
@@ -24,9 +24,8 @@ class TestLoadConfig:
     def test_load_config_standard_json(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # Clear relevant env vars to avoid leakage from host environment
         for key in (
-            "DISCORD_BOT_TOKEN",
-            "DISCORD_CHANNEL_ID",
-            "DISCORD_WEBHOOK_URL",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_CHAT_ID",
             "DEVICE_NAME",
         ):
             monkeypatch.delenv(key, raising=False)
@@ -60,11 +59,10 @@ class TestLoadConfig:
                 "hourly_snapshot_enabled": False,
                 "hourly_snapshot_interval_sec": 1800,
             },
-            "discord": {
-                "channel_id": 111222333444,
+            "telegram": {
+                "chat_id": 111222333444,
                 "authorized_user_ids": [1051902789833457684],
                 "panel_update_interval_sec": 45,
-                "bot_name": "RoWatch-Test",
             },
         }
         cfg_file = tmp_path / "config.json"
@@ -91,16 +89,15 @@ class TestLoadConfig:
         assert cfg.watchdog.launch_grace_period_sec == 75
         assert cfg.watchdog.hourly_snapshot_enabled is False
 
-        assert isinstance(cfg.discord, DiscordConfig)
-        assert cfg.discord.channel_id == 111222333444
-        assert cfg.discord.authorized_user_ids == [1051902789833457684]
-        assert cfg.discord.bot_name == "RoWatch-Test"
+        assert isinstance(cfg.telegram, TelegramConfig)
+        assert cfg.telegram.chat_id == 111222333444
+        assert cfg.telegram.authorized_user_ids == [1051902789833457684]
+        assert cfg.telegram.panel_update_interval_sec == 45
 
     def test_load_config_env_overrides(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for key in (
-            "DISCORD_BOT_TOKEN",
-            "DISCORD_CHANNEL_ID",
-            "DISCORD_WEBHOOK_URL",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_CHAT_ID",
             "DEVICE_NAME",
         ):
             monkeypatch.delenv(key, raising=False)
@@ -109,7 +106,7 @@ class TestLoadConfig:
             "device_name": "R1-ORIGINAL",
             "private_url": "https://www.roblox.com/share?code=ABC&type=Server",
             "instances": [{"package": "com.roblox.client", "label": "Main"}],
-            "discord": {"channel_id": 100, "authorized_user_ids": []},
+            "telegram": {"chat_id": 100, "authorized_user_ids": []},
         }
         cfg_file = tmp_path / "config.json"
         cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
@@ -118,9 +115,8 @@ class TestLoadConfig:
         env_file.write_text(
             "\n".join(
                 [
-                    "DISCORD_BOT_TOKEN=secret_test_token_123",
-                    "DISCORD_CHANNEL_ID=9876543210",
-                    "DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/1/abc",
+                    "TELEGRAM_BOT_TOKEN=secret_test_token_123",
+                    "TELEGRAM_CHAT_ID=-1009876543210",
                     "DEVICE_NAME=R9-ENV-OVERRIDE",
                 ]
             )
@@ -131,10 +127,8 @@ class TestLoadConfig:
         cfg = load_config(config_path=str(cfg_file), env_path=str(env_file))
 
         assert cfg.device_name == "R9-ENV-OVERRIDE"
-        assert cfg.discord.channel_id == 9876543210
-        # Bot token may be stored on cfg.discord.bot_token or cfg.discord.token
-        token = getattr(cfg.discord, "bot_token", None) or getattr(cfg.discord, "token", None)
-        assert token == "secret_test_token_123"
+        assert cfg.telegram.chat_id == -1009876543210
+        assert cfg.telegram.bot_token == "secret_test_token_123"
 
     def test_load_config_legacy_pkg_label_format(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

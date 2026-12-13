@@ -1,4 +1,4 @@
-"""RoWatch — Android/Termux Roblox watchdog with Presence API & Discord control."""
+"""RoWatch — Android/Termux Roblox watchdog with Presence API & live Telegram control panel."""
 
 from __future__ import annotations
 

@@ -88,7 +88,7 @@ class StateStore:
             self._data[key] = value
             self._save_local_unlocked()
 
-    def _get_local_panel(self, device_name: str) -> Optional[dict[str, int]]:
+    def _get_local_panel(self, device_name: str) -> Optional[dict[str, Any]]:
         with self._lock:
             panels = self._data.get("panels")
             if not isinstance(panels, dict):
@@ -101,11 +101,22 @@ class StateStore:
             if channel_id is None or message_id is None:
                 return None
             try:
-                return {"channel_id": int(channel_id), "message_id": int(message_id)}
+                return {
+                    "channel_id": int(channel_id),
+                    "message_id": int(message_id),
+                    "is_photo": bool(entry.get("is_photo", False)),
+                }
             except (TypeError, ValueError):
                 return None
 
-    def _set_local_panel(self, device_name: str, channel_id: int, message_id: int) -> None:
+    def _set_local_panel(
+        self,
+        device_name: str,
+        channel_id: int,
+        message_id: int,
+        *,
+        is_photo: bool = False,
+    ) -> None:
         with self._lock:
             panels = self._data.get("panels")
             if not isinstance(panels, dict):
@@ -114,15 +125,21 @@ class StateStore:
             panels[device_name] = {
                 "channel_id": int(channel_id),
                 "message_id": int(message_id),
+                "is_photo": bool(is_photo),
             }
             self._save_local_unlocked()
 
-    async def get_panel_message(self, device_name: str) -> Optional[dict[str, int]]:
-        """Return ``{"channel_id": int, "message_id": int}`` for the device panel, or ``None``."""
+    async def get_panel_message(self, device_name: str) -> Optional[dict[str, Any]]:
+        """Return ``{"channel_id": int, "message_id": int, "is_photo": bool}`` or ``None``."""
         return self._get_local_panel(device_name)
 
     async def save_panel_message(
-        self, device_name: str, channel_id: int, message_id: int
+        self,
+        device_name: str,
+        channel_id: int,
+        message_id: int,
+        *,
+        is_photo: bool = False,
     ) -> None:
         """Persist the panel message location locally."""
-        self._set_local_panel(device_name, channel_id, message_id)
+        self._set_local_panel(device_name, channel_id, message_id, is_photo=is_photo)

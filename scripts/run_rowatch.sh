@@ -97,9 +97,9 @@ BACKOFF=$MIN_BACKOFF
 while [ "$STOP_REQUESTED" -eq 0 ]; do
     rotate_log
     START_TS=$(date +%s)
-    log "Launching: $PYTHON_BIN -m rowatch.main"
+    log "Launching: $PYTHON_BIN -u -m rowatch.main"
 
-    "$PYTHON_BIN" -m rowatch.main >> "$SUPERVISOR_LOG" 2>&1 &
+    "$PYTHON_BIN" -u -m rowatch.main >> "$SUPERVISOR_LOG" 2>&1 &
     CHILD_PID=$!
 
     # Protect child Python process from Android LMK if running with root privileges

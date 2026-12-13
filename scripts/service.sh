@@ -2,7 +2,7 @@
 # Magisk Boot Service for RoWatch
 # Install to: /data/adb/service.d/99_rowatch.sh (chmod 755)
 #
-# Secrets (DISCORD_BOT_TOKEN, etc.) are NEVER stored in this file.
+# Secrets (TELEGRAM_BOT_TOKEN, etc.) are NEVER stored in this file.
 # Configure them in $ROWATCH_DIR/.env instead.
 
 TERMUX_HOME="/data/data/com.termux/files/home"
@@ -59,7 +59,7 @@ NET_READY=0
 while [ "$NET_WAITED" -lt "$NET_TIMEOUT" ]; do
     if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
         # Also verify DNS resolution if possible
-        if ping -c 1 -W 2 discord.com >/dev/null 2>&1 || ping -c 1 -W 2 api.roblox.com >/dev/null 2>&1; then
+        if ping -c 1 -W 2 api.telegram.org >/dev/null 2>&1 || ping -c 1 -W 2 api.roblox.com >/dev/null 2>&1; then
             NET_READY=1
             break
         fi

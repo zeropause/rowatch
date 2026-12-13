@@ -1,4 +1,4 @@
-"""Unit tests for the interactive RoWatch onboarding wizard."""
+"""Unit tests for the interactive RoWatch (Telegram) onboarding wizard."""
 
 from __future__ import annotations
 
@@ -13,9 +13,8 @@ from rowatch.onboarding import run_onboarding
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
-        "DISCORD_BOT_TOKEN",
-        "DISCORD_CHANNEL_ID",
-        "DISCORD_WEBHOOK_URL",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
         "DEVICE_NAME",
         "PRIVATE_URL",
     ):
@@ -26,9 +25,8 @@ def test_onboarding_public_lobby_single_original_package(tmp_path: Path) -> None
     answers = iter(
         [
             "R1-CLOUD",          # device_name
-            "bot_token_abc",     # DISCORD_BOT_TOKEN
-            "123456789",         # DISCORD_CHANNEL_ID
-            "https://discord.com/api/webhooks/1/tok",  # DISCORD_WEBHOOK_URL
+            "123456:ABC-DEF",    # TELEGRAM_BOT_TOKEN
+            "987654321",         # TELEGRAM_CHAT_ID
             "111, 222",          # authorized_user_ids
             "1",                 # join mode: 1 = Public Lobby
             "2753915549",        # Place ID
@@ -38,8 +36,7 @@ def test_onboarding_public_lobby_single_original_package(tmp_path: Path) -> None
             "n",                 # add another instance?
             "y",                 # use_presence_api
             "y",                 # extract_cookies_from_root
-            "y",                 # hourly_snapshot
-            "1800",              # snapshot interval
+            "45",                # panel refresh interval (sec)
         ]
     )
 
@@ -59,18 +56,18 @@ def test_onboarding_public_lobby_single_original_package(tmp_path: Path) -> None
     assert cfg.instances[0].package == "com.roblox.client"
     assert cfg.instances[0].label == "R1-CLOUD"
     assert cfg.instances[0].expected_place_id == 2753915549
-    assert cfg.discord.channel_id == 123456789
-    assert cfg.discord.authorized_user_ids == [111, 222]
-    assert cfg.watchdog.hourly_snapshot_interval_sec == 1800
+    assert cfg.telegram.bot_token == "123456:ABC-DEF"
+    assert cfg.telegram.chat_id == 987654321
+    assert cfg.telegram.authorized_user_ids == [111, 222]
+    assert cfg.telegram.panel_update_interval_sec == 45
 
 
 def test_onboarding_private_server_mode(tmp_path: Path) -> None:
     answers = iter(
         [
             "R2-PRIV",
-            "",                  # headless webhook-only
-            "0",
-            "https://discord.com/api/webhooks/2/tok",
+            "",                  # headless watchdog-only
+            "-1001234567890",    # group chat ID (negative int)
             "",
             "2",                 # join mode: 2 = Private Server
             "https://www.roblox.com/share?code=XYZ&type=Server",
@@ -81,7 +78,7 @@ def test_onboarding_private_server_mode(tmp_path: Path) -> None:
             "n",
             "y",
             "n",                 # no root cookie extraction
-            "n",                 # no hourly snapshot
+            "60",                # panel refresh interval
         ]
     )
 
@@ -97,6 +94,6 @@ def test_onboarding_private_server_mode(tmp_path: Path) -> None:
     cfg = load_config(config_path=str(cfg_path), env_path=str(env_path))
     assert cfg.device_name == "R2-PRIV"
     assert cfg.private_url == "https://www.roblox.com/share?code=XYZ&type=Server"
+    assert cfg.telegram.chat_id == -1001234567890
     assert cfg.instances[0].user_id == 998877
     assert cfg.watchdog.extract_cookies_from_root is False
-    assert cfg.watchdog.hourly_snapshot_enabled is False

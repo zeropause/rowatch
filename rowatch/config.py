@@ -39,15 +39,13 @@ class WatchdogConfig:
 
 
 @dataclass
-class DiscordConfig:
-    """Discord bot and webhook settings."""
+class TelegramConfig:
+    """Telegram Bot control panel and notification settings."""
 
     bot_token: str = ""
-    channel_id: int = 0
-    webhook_url: str = ""
+    chat_id: int = 0
     authorized_user_ids: list[int] = field(default_factory=list)
     panel_update_interval_sec: int = 60
-    bot_name: str = "RoWatch"
 
 
 @dataclass
@@ -58,7 +56,7 @@ class AppConfig:
     private_url: str = ""
     instances: list[InstanceConfig] = field(default_factory=list)
     watchdog: WatchdogConfig = field(default_factory=WatchdogConfig)
-    discord: DiscordConfig = field(default_factory=DiscordConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
     log_dir: str = "logs"
     state_file: str = "rowatch_state.json"
     screenshot_dir: str = "/sdcard/.rowatch_shots"
@@ -236,40 +234,38 @@ def _parse_watchdog(raw: Any) -> WatchdogConfig:
     return cfg
 
 
-def _parse_discord(raw: Any) -> DiscordConfig:
+def _parse_telegram(raw: Any) -> TelegramConfig:
     if raw is None:
-        return DiscordConfig()
+        return TelegramConfig()
     if not isinstance(raw, dict):
-        raise ValueError("'discord' must be an object")
+        raise ValueError("'telegram' must be an object")
 
-    defaults = DiscordConfig()
+    defaults = TelegramConfig()
     raw_auth_ids = raw.get("authorized_user_ids", [])
     if raw_auth_ids is None:
         raw_auth_ids = []
     if not isinstance(raw_auth_ids, list):
-        raise ValueError("discord.authorized_user_ids must be a list")
+        raise ValueError("telegram.authorized_user_ids must be a list")
     auth_ids = [
-        _parse_int(uid, f"discord.authorized_user_ids[{i}]")
+        _parse_int(uid, f"telegram.authorized_user_ids[{i}]")
         for i, uid in enumerate(raw_auth_ids)
     ]
 
     panel_interval = _parse_int(
         raw.get("panel_update_interval_sec"),
-        "discord.panel_update_interval_sec",
+        "telegram.panel_update_interval_sec",
         defaults.panel_update_interval_sec,
     )
     if panel_interval < 1:
-        raise ValueError("discord.panel_update_interval_sec must be >= 1")
+        raise ValueError("telegram.panel_update_interval_sec must be >= 1")
 
-    return DiscordConfig(
+    return TelegramConfig(
         bot_token=str(raw.get("bot_token", defaults.bot_token) or "").strip(),
-        channel_id=_parse_int(
-            raw.get("channel_id"), "discord.channel_id", defaults.channel_id
+        chat_id=_parse_int(
+            raw.get("chat_id"), "telegram.chat_id", defaults.chat_id
         ),
-        webhook_url=str(raw.get("webhook_url", defaults.webhook_url) or "").strip(),
         authorized_user_ids=auth_ids,
         panel_update_interval_sec=panel_interval,
-        bot_name=str(raw.get("bot_name", defaults.bot_name) or defaults.bot_name).strip(),
     )
 
 
@@ -277,9 +273,8 @@ def load_config(config_path: str = "config.json", env_path: str = ".env") -> App
     """Load configuration from .env and config.json with environment overrides.
 
     Environment variables override JSON values when non-empty:
-      - DISCORD_BOT_TOKEN
-      - DISCORD_CHANNEL_ID
-      - DISCORD_WEBHOOK_URL
+      - TELEGRAM_BOT_TOKEN
+      - TELEGRAM_CHAT_ID
       - DEVICE_NAME
       - PRIVATE_URL
     """
@@ -307,7 +302,7 @@ def load_config(config_path: str = "config.json", env_path: str = ".env") -> App
     private_url = str(data.get("private_url", defaults.private_url) or "").strip()
     instances = _parse_instances(data.get("instances", []))
     watchdog = _parse_watchdog(data.get("watchdog"))
-    discord = _parse_discord(data.get("discord"))
+    telegram = _parse_telegram(data.get("telegram"))
     log_dir = str(data.get("log_dir", defaults.log_dir) or defaults.log_dir).strip()
     state_file = str(
         data.get("state_file", defaults.state_file) or defaults.state_file
@@ -317,17 +312,13 @@ def load_config(config_path: str = "config.json", env_path: str = ".env") -> App
     ).strip()
 
     # Environment variable overrides (only when non-empty)
-    env_bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    env_bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if env_bot_token:
-        discord.bot_token = env_bot_token
+        telegram.bot_token = env_bot_token
 
-    env_channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip()
-    if env_channel_id:
-        discord.channel_id = _parse_int(env_channel_id, "DISCORD_CHANNEL_ID")
-
-    env_webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
-    if env_webhook_url:
-        discord.webhook_url = env_webhook_url
+    env_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if env_chat_id:
+        telegram.chat_id = _parse_int(env_chat_id, "TELEGRAM_CHAT_ID")
 
     env_device_name = os.environ.get("DEVICE_NAME", "").strip()
     if env_device_name:
@@ -345,7 +336,7 @@ def load_config(config_path: str = "config.json", env_path: str = ".env") -> App
         private_url=private_url,
         instances=instances,
         watchdog=watchdog,
-        discord=discord,
+        telegram=telegram,
         log_dir=log_dir,
         state_file=state_file,
         screenshot_dir=screenshot_dir,

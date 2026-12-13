@@ -1,6 +1,6 @@
 {
-  "device_name": "REDFINGER-1",
-  "private_url": "https://www.roblox.com/share?code=4ed90d059d37794a8350bdb1f72b2b0d&type=Server", // add your custom game here
+  "device_name": "R1-VSP",
+  "private_url": "roblox://placeId=2753915549",
   "log_dir": "logs",
   "state_file": "rowatch_state.json",
   "screenshot_dir": "/sdcard/.rowatch_shots",
@@ -27,12 +27,9 @@
     "hourly_snapshot_enabled": true,
     "hourly_snapshot_interval_sec": 3600
   },
-  "discord": {
-    "channel_id": 0,
-    "authorized_user_ids": [
-      123456789012345678
-    ],
-    "panel_update_interval_sec": 60,
-    "bot_name": "RoWatch"
+  "telegram": {
+    "chat_id": 0,
+    "authorized_user_ids": [],
+    "panel_update_interval_sec": 60
   }
 }

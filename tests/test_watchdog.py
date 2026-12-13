@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rowatch.config import AppConfig, DiscordConfig, InstanceConfig, WatchdogConfig
+from rowatch.config import AppConfig, InstanceConfig, TelegramConfig, WatchdogConfig
 from rowatch.roblox_presence import PresenceResult, PresenceType
 from rowatch.watchdog import InstanceState, WatchdogManager
 
@@ -49,11 +49,10 @@ def _make_config(
             hourly_snapshot_enabled=False,
             hourly_snapshot_interval_sec=3600,
         ),
-        discord=DiscordConfig(
-            channel_id=0,
+        telegram=TelegramConfig(
+            chat_id=0,
             authorized_user_ids=[],
             panel_update_interval_sec=60,
-            bot_name="RoWatch-Test",
         ),
     )
 

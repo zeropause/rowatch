@@ -79,7 +79,7 @@ if [ ! -f "$ROWATCH_DIR/.env" ]; then
     if [ -f "$ROWATCH_DIR/.env.example" ]; then
         cp "$ROWATCH_DIR/.env.example" "$ROWATCH_DIR/.env"
         chmod 600 "$ROWATCH_DIR/.env" || true
-        ok "Created .env from .env.example (please fill in DISCORD_BOT_TOKEN)."
+        ok "Created .env from .env.example (please fill in TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID)."
     else
         warn ".env.example not found; skipping .env creation."
     fi
