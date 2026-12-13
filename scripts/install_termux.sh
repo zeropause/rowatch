@@ -97,7 +97,7 @@ if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     read -r -p "Run interactive RoWatch onboarding wizard now? [Y/n]: " RUN_WIZARD
     case "${RUN_WIZARD:-y}" in
         [yY]|[yY][eE][sS])
-            "$VENV_DIR/bin/python" -m rowatch.onboarding
+            "$VENV_DIR/bin/python" -u -m rowatch.onboarding < /dev/tty
             ;;
         *)
             info "Skipped onboarding wizard (you can run it later via: .venv/bin/python -m rowatch.main --setup)."

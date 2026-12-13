@@ -24,19 +24,19 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_onboarding_public_lobby_single_original_package(tmp_path: Path) -> None:
     answers = iter(
         [
-            "R1-CLOUD",          # device_name
-            "123456:ABC-DEF",    # TELEGRAM_BOT_TOKEN
-            "987654321",         # TELEGRAM_CHAT_ID
-            "111, 222",          # authorized_user_ids
-            "1",                 # join mode: 1 = Public Lobby
-            "2753915549",        # Place ID
-            "",                  # package (default com.roblox.client)
-            "",                  # label (default device_name)
-            "",                  # manual user_id (auto via cookie)
-            "n",                 # add another instance?
-            "y",                 # use_presence_api
-            "y",                 # extract_cookies_from_root
-            "45",                # panel refresh interval (sec)
+            "R1-CLOUD",                           # device_name
+            "123456789:ABCdefGHIjklMNOpqrSTUvwx", # TELEGRAM_BOT_TOKEN
+            "987654321",                          # TELEGRAM_CHAT_ID
+            "111, 222",                           # authorized_user_ids
+            "1",                                  # join mode: 1 = Public Lobby
+            "2753915549",                         # Place ID
+            "",                                   # package (default com.roblox.client)
+            "",                                   # label (default device_name)
+            "",                                   # manual user_id (auto via cookie)
+            "n",                                  # add another instance?
+            "y",                                  # use_presence_api
+            "y",                                  # extract_cookies_from_root
+            "45",                                 # panel refresh interval (sec)
         ]
     )
 
@@ -56,19 +56,18 @@ def test_onboarding_public_lobby_single_original_package(tmp_path: Path) -> None
     assert cfg.instances[0].package == "com.roblox.client"
     assert cfg.instances[0].label == "R1-CLOUD"
     assert cfg.instances[0].expected_place_id == 2753915549
-    assert cfg.telegram.bot_token == "123456:ABC-DEF"
+    assert cfg.telegram.bot_token == "123456789:ABCdefGHIjklMNOpqrSTUvwx"
     assert cfg.telegram.chat_id == 987654321
     assert cfg.telegram.authorized_user_ids == [111, 222]
     assert cfg.telegram.panel_update_interval_sec == 45
 
 
-def test_onboarding_private_server_mode(tmp_path: Path) -> None:
+def test_onboarding_private_server_headless_skip_mode(tmp_path: Path) -> None:
     answers = iter(
         [
             "R2-PRIV",
-            "",                  # headless watchdog-only
-            "-1001234567890",    # group chat ID (negative int)
-            "",
+            "",                  # empty rejected -> re-prompts!
+            "skip",              # explicit skip for headless mode
             "2",                 # join mode: 2 = Private Server
             "https://www.roblox.com/share?code=XYZ&type=Server",
             "",                  # optional expected_place_id
@@ -94,6 +93,7 @@ def test_onboarding_private_server_mode(tmp_path: Path) -> None:
     cfg = load_config(config_path=str(cfg_path), env_path=str(env_path))
     assert cfg.device_name == "R2-PRIV"
     assert cfg.private_url == "https://www.roblox.com/share?code=XYZ&type=Server"
-    assert cfg.telegram.chat_id == -1001234567890
+    assert cfg.telegram.bot_token == ""
+    assert cfg.telegram.chat_id == 0
     assert cfg.instances[0].user_id == 998877
     assert cfg.watchdog.extract_cookies_from_root is False
