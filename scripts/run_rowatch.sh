@@ -50,6 +50,16 @@ run_bounded() {
     fi
 }
 
+# Run a command via unhooked /system/bin/sh without Termux LD_PRELOAD
+# (works around Termux 0.119-beta libtermux-exec-ld-preload.so argv[0] shift on Go binaries)
+run_clean() {
+    if [ -x /system/bin/sh ]; then
+        LD_PRELOAD="" /system/bin/sh -c 'unset LD_PRELOAD TERMUX_EXEC__PROC_SELF_EXE; exec "$@"' _ "$@"
+    else
+        env -u LD_PRELOAD "$@"
+    fi
+}
+
 cleanup_stale_app_pid() {
     if [ -f "$APP_PID_FILE" ]; then
         local app_pid
@@ -127,7 +137,7 @@ if [ ! -x "$BIN_PATH" ]; then
         fi
         log "Binary not found at $BIN_PATH; building native Android binary ($GO_BIN, GOROOT=${GOROOT:-auto})..."
         mkdir -p "$ROWATCH_DIR/bin"
-        env -u LD_PRELOAD "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
+        run_clean "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed (run 'bash scripts/install_termux.sh' to install golang + clang)."
             exit 1
         }
@@ -148,7 +158,7 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     START_TS=$(date +%s)
     log "Launching: $BIN_PATH"
 
-    env -u LD_PRELOAD "$BIN_PATH" >> "$SUPERVISOR_LOG" 2>&1 &
+    run_clean "$BIN_PATH" >> "$SUPERVISOR_LOG" 2>&1 &
     CHILD_PID=$!
 
     if [ -w "/proc/$CHILD_PID/oom_score_adj" ]; then

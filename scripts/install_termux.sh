@@ -28,6 +28,16 @@ ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$1"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$1"; }
 error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$1"; }
 
+# Run a command via unhooked /system/bin/sh without Termux LD_PRELOAD
+# (works around Termux 0.119-beta libtermux-exec-ld-preload.so argv[0] shift on Go binaries)
+run_clean() {
+    if [ -x /system/bin/sh ]; then
+        LD_PRELOAD="" /system/bin/sh -c 'unset LD_PRELOAD TERMUX_EXEC__PROC_SELF_EXE; exec "$@"' _ "$@"
+    else
+        env -u LD_PRELOAD "$@"
+    fi
+}
+
 info "RoWatch (Native Go) Installer — Project directory: $ROWATCH_DIR"
 cd "$ROWATCH_DIR"
 
@@ -66,7 +76,7 @@ fi
 
 mkdir -p "$BIN_DIR"
 info "Building genuine native Android binary ($BIN_PATH) using $GO_BIN..."
-env -u LD_PRELOAD "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+run_clean "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
 chmod +x "$BIN_PATH"
 ok "Built native binary: $BIN_PATH"
 
@@ -112,7 +122,7 @@ if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     fi
     case "$RUN_WIZARD" in
         [yY]|[yY][eE][sS])
-            env -u LD_PRELOAD "$BIN_PATH" --setup < /dev/tty
+            run_clean "$BIN_PATH" --setup < /dev/tty
             ;;
         *)
             info "Using saved config.json & .env (re-run anytime via: ./bin/rowatch --setup)."
