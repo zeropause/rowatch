@@ -64,15 +64,17 @@ info "Installing Python dependencies from requirements.txt..."
 ok "Python dependencies installed."
 
 # 4. Initialize config.json and .env from templates if missing
-if [ ! -f "$ROWATCH_DIR/config.json" ]; then
+HAD_CONFIG=0
+if [ -f "$ROWATCH_DIR/config.json" ]; then
+    HAD_CONFIG=1
+    info "config.json already exists; keeping saved configuration."
+else
     if [ -f "$ROWATCH_DIR/config.example.json" ]; then
         cp "$ROWATCH_DIR/config.example.json" "$ROWATCH_DIR/config.json"
         ok "Created config.json from config.example.json (please edit with your packages & private URL)."
     else
         warn "config.example.json not found; skipping config.json creation."
     fi
-else
-    info "config.json already exists; keeping existing file."
 fi
 
 if [ ! -f "$ROWATCH_DIR/.env" ]; then
@@ -91,16 +93,22 @@ fi
 chmod +x "$ROWATCH_DIR/scripts/run_rowatch.sh" "$ROWATCH_DIR/scripts/service.sh" "$ROWATCH_DIR/scripts/install_termux.sh"
 ok "Marked scripts as executable."
 
-# 6. Optional interactive onboarding wizard
+# 6. Optional interactive onboarding wizard (only default Yes on fresh install)
 if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     printf '\n'
-    read -r -p "Run interactive RoWatch onboarding wizard now? [Y/n]: " RUN_WIZARD
-    case "${RUN_WIZARD:-y}" in
+    if [ "$HAD_CONFIG" -eq 1 ]; then
+        read -r -p "Saved config.json found. Re-run onboarding wizard from scratch? [y/N]: " RUN_WIZARD
+        RUN_WIZARD="${RUN_WIZARD:-n}"
+    else
+        read -r -p "Run interactive RoWatch onboarding wizard now? [Y/n]: " RUN_WIZARD
+        RUN_WIZARD="${RUN_WIZARD:-y}"
+    fi
+    case "$RUN_WIZARD" in
         [yY]|[yY][eE][sS])
             "$VENV_DIR/bin/python" -u -m rowatch.onboarding < /dev/tty
             ;;
         *)
-            info "Skipped onboarding wizard (you can run it later via: .venv/bin/python -m rowatch.main --setup)."
+            info "Using saved config.json & .env (re-run anytime via: .venv/bin/python -m rowatch.main --setup)."
             ;;
     esac
 fi

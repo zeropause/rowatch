@@ -243,34 +243,61 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _resolve_project_path(raw_path: str, default_name: str) -> Path:
+    """Use CWD path if present, otherwise fall back to the repo root next to rowatch/."""
+    candidate = Path(raw_path)
+    if candidate.is_absolute() or candidate.exists() or raw_path != default_name:
+        return candidate
+    repo_root = Path(__file__).resolve().parent.parent
+    repo_candidate = repo_root / raw_path
+    if repo_candidate.exists():
+        return repo_candidate
+    return candidate
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint for ``python -m rowatch.main``."""
     args = _parse_args(argv)
 
-    cfg_missing = not Path(args.config).is_file()
+    config_path = _resolve_project_path(args.config, "config.json")
+    env_path = _resolve_project_path(args.env, ".env")
+
+    cfg_missing = not config_path.is_file()
     if args.setup or cfg_missing:
         if args.setup or sys.stdin.isatty():
             from rowatch.onboarding import run_onboarding
 
             if cfg_missing and not args.setup:
                 print(
-                    f"Configuration file '{args.config}' not found. Starting onboarding wizard..."
+                    f"Configuration file '{config_path}' not found. Starting onboarding wizard..."
                 )
-            run_onboarding(config_path=args.config, env_path=args.env)
+            run_onboarding(config_path=str(config_path), env_path=str(env_path))
             if args.setup:
                 return 0
         else:
             print(
-                f"ERROR: Configuration file '{args.config}' not found. "
+                f"ERROR: Configuration file '{config_path}' not found. "
                 "Run 'python -m rowatch.main --setup' interactively to configure RoWatch.",
                 file=sys.stderr,
             )
             return 1
 
-    config = load_config(config_path=args.config, env_path=args.env)
+    config = load_config(config_path=str(config_path), env_path=str(env_path))
+
+    # Anchor relative runtime paths (logs, state, pid) to config.json's directory
+    base_dir = config_path.resolve().parent
+    if config.log_dir and not Path(config.log_dir).is_absolute():
+        config.log_dir = str(base_dir / config.log_dir)
+    if config.state_file and not Path(config.state_file).is_absolute():
+        config.state_file = str(base_dir / config.state_file)
+
+    pid_path = Path(args.pid_file)
+    if not pid_path.is_absolute():
+        pid_path = base_dir / pid_path
+
     setup_logging(log_dir=config.log_dir or "logs", level=args.log_level or "INFO")
 
-    pid_lock = PidLockFile(args.pid_file)
+    pid_lock = PidLockFile(pid_path)
     if not pid_lock.acquire():
         return 1
 

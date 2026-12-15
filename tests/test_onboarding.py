@@ -97,3 +97,52 @@ def test_onboarding_private_server_headless_skip_mode(tmp_path: Path) -> None:
     assert cfg.telegram.chat_id == 0
     assert cfg.instances[0].user_id == 998877
     assert cfg.watchdog.extract_cookies_from_root is False
+
+
+def test_main_uses_saved_config_on_restart_without_onboarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When config.json already exists, main() starts directly without re-running onboarding."""
+    from unittest.mock import AsyncMock, patch
+
+    from rowatch import main as main_mod
+
+    cfg_path = tmp_path / "config.json"
+    env_path = tmp_path / ".env"
+    answers = iter(
+        [
+            "R1-SAVED",
+            "123456789:ABCdefGHIjklMNOpqrSTUvwx",
+            "987654321",
+            "",
+            "1",
+            "2753915549",
+            "",
+            "",
+            "",
+            "n",
+            "y",
+            "y",
+            "60",
+        ]
+    )
+    run_onboarding(
+        config_path=str(cfg_path),
+        env_path=str(env_path),
+        input_fn=lambda _p: next(answers),
+        output_fn=lambda _m: None,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    run_app_mock = AsyncMock(return_value=0)
+    with patch("rowatch.onboarding.run_onboarding") as onboard_mock, patch.object(
+        main_mod, "run_app", run_app_mock
+    ):
+        rc = main_mod.main(["--config", str(cfg_path), "--env", str(env_path)])
+
+    assert rc == 0
+    onboard_mock.assert_not_called()
+    run_app_mock.assert_awaited_once()
+    loaded_cfg = run_app_mock.call_args.args[0]
+    assert loaded_cfg.device_name == "R1-SAVED"
+
