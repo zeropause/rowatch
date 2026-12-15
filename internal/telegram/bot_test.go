@@ -37,6 +37,7 @@ func (f *fakeSender) SendMessage(_ string, _ int64, _ map[string]any) (int64, bo
 	f.sendMsgCalls++
 	return 6001, true
 }
+func (f *fakeSender) DeleteMessage(_ int64, _ int64) {}
 func (f *fakeSender) EditMessage(_ int64, _ string, _ int64, _ map[string]any) telegram.EditResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -296,7 +296,8 @@ type TGAPIResponse struct {
 	Description string          `json:"description"`
 	Result      json.RawMessage `json:"result"`
 	Parameters  struct {
-		RetryAfter float64 `json:"retry_after"`
+		RetryAfter      float64 `json:"retry_after"`
+		MigrateToChatID int64   `json:"migrate_to_chat_id"`
 	} `json:"parameters"`
 }
 
@@ -341,10 +342,34 @@ func (n *Notifier) APICall(method string, payload map[string]any) (TGAPIResponse
 			Error:         fmt.Sprintf("HTTP 429 retry_after=%.0fs", ra),
 		}
 	}
+	if out.Parameters.MigrateToChatID != 0 && out.Parameters.MigrateToChatID != n.cfg.Telegram.ChatID {
+		slog.Warn("Telegram group upgraded to supergroup; auto-switching chat_id",
+			"old_chat_id", n.cfg.Telegram.ChatID,
+			"new_chat_id", out.Parameters.MigrateToChatID,
+		)
+		n.cfg.Telegram.ChatID = out.Parameters.MigrateToChatID
+		if payload != nil {
+			payload["chat_id"] = out.Parameters.MigrateToChatID
+		}
+		return n.APICall(method, payload)
+	}
 	return out, EditResult{
 		PermanentGone: IsPermanentMessageGoneError(out.Description),
 		Error:         out.Description,
 	}
+}
+
+func (n *Notifier) DeleteMessage(msgID int64, chatID int64) {
+	if chatID == 0 {
+		chatID = n.ChatID()
+	}
+	if chatID == 0 || msgID == 0 || n.Token() == "" {
+		return
+	}
+	_, _ = n.APICall("deleteMessage", map[string]any{
+		"chat_id":    chatID,
+		"message_id": msgID,
+	})
 }
 
 func (n *Notifier) GetMe() (string, int64, bool) {
@@ -473,6 +498,14 @@ func (n *Notifier) SendPhotoPanel(photoPath, caption string, chatID int64, kb ma
 
 	var parsed TGAPIResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil || !parsed.OK {
+		if parsed.Parameters.MigrateToChatID != 0 && parsed.Parameters.MigrateToChatID != chatID {
+			slog.Warn("Telegram group upgraded to supergroup during sendPhoto; retrying with new chat_id",
+				"old_chat_id", chatID,
+				"new_chat_id", parsed.Parameters.MigrateToChatID,
+			)
+			n.cfg.Telegram.ChatID = parsed.Parameters.MigrateToChatID
+			return n.SendPhotoPanel(photoPath, caption, parsed.Parameters.MigrateToChatID, kb)
+		}
 		slog.Warn("Telegram sendPhoto failed", "desc", parsed.Description)
 		return 0, false
 	}
@@ -575,6 +608,7 @@ type BotPanelSender interface {
 	GetMe() (string, int64, bool)
 	APICall(method string, payload map[string]any) (TGAPIResponse, EditResult)
 	SendMessage(text string, chatID int64, kb map[string]any) (int64, bool)
+	DeleteMessage(msgID int64, chatID int64)
 	EditMessage(msgID int64, text string, chatID int64, kb map[string]any) EditResult
 	EditCaption(msgID int64, caption string, chatID int64, kb map[string]any) EditResult
 	SendPhotoPanel(photoPath, caption string, chatID int64, kb map[string]any) (int64, bool)
@@ -721,6 +755,19 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 				slog.Warn("Saved photo panel permanently gone; recreating", "msg_id", saved.MessageID)
 			}
 		} else {
+			// Saved panel is text-only: if we now have a valid screenshot, upgrade it once
+			// to a photo panel and delete the old text placeholder so only 1 message remains.
+			if hasShot {
+				if newID, ok := b.sender.SendPhotoPanel(shot, caption, 0, kb); ok && newID > 0 {
+					b.sender.DeleteMessage(saved.MessageID, 0)
+					_ = b.store.SavePanelMessage(b.cfg.DeviceName, state.PanelLocation{
+						ChannelID: b.sender.ChatID(),
+						MessageID: newID,
+						IsPhoto:   true,
+					})
+					return newID
+				}
+			}
 			res := b.sender.EditMessage(saved.MessageID, caption, 0, kb)
 			if res.OK || !res.PermanentGone {
 				return saved.MessageID
