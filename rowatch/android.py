@@ -16,6 +16,9 @@ from typing import Optional
 logger = logging.getLogger("rowatch.android")
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MIN_PNG_BYTES = 100
+_STALE_TEMP_AGE_SEC = 600  # 10 minutes
+_TEMP_SHOT_PREFIXES = ("rowatch_shot_", "rowatch_cap_")
 
 
 @dataclass
@@ -96,6 +99,57 @@ def _read_text_file(path: str) -> Optional[str]:
         return None
 
 
+def _is_valid_png_bytes(data: bytes, min_bytes: int = _MIN_PNG_BYTES) -> bool:
+    """Return True if data starts with the 8-byte PNG magic header and has non-trivial size."""
+    return len(data) > min_bytes and data.startswith(_PNG_MAGIC)
+
+
+def _is_valid_png_file(path: str, min_bytes: int = _MIN_PNG_BYTES) -> bool:
+    """Return True if path exists, is readable, > min_bytes, and starts with PNG magic."""
+    try:
+        if os.path.getsize(path) <= min_bytes:
+            return False
+        with open(path, "rb") as fh:
+            return fh.read(8) == _PNG_MAGIC
+    except OSError:
+        return False
+
+
+def _safe_unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _cleanup_local_temp_shots(
+    temp_dir: Optional[str] = None,
+    max_age_sec: float = _STALE_TEMP_AGE_SEC,
+) -> int:
+    """Remove stale rowatch_shot_*.png / rowatch_cap_*.png files older than max_age_sec."""
+    target_dir = temp_dir or tempfile.gettempdir()
+    now = time.time()
+    removed = 0
+    try:
+        with os.scandir(target_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".png"):
+                    continue
+                if not entry.name.startswith(_TEMP_SHOT_PREFIXES):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    if (now - entry.stat().st_mtime) > max_age_sec:
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return removed
+
+
 class AndroidController:
     """Executes non-blocking root shell commands on Android/Termux."""
 
@@ -133,6 +187,39 @@ class AndroidController:
         stdout = stdout_b.decode("utf-8", errors="replace").strip()
         stderr = stderr_b.decode("utf-8", errors="replace").strip()
         return proc.returncode if proc.returncode is not None else -1, stdout, stderr
+
+    async def run_root_bytes(
+        self, cmd: str, timeout: float = 30.0
+    ) -> tuple[int, bytes, str]:
+        """Run a shell command as root and return raw stdout bytes plus decoded stderr."""
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        argv = ["sh", "-c", cmd] if is_root else ["su", "-c", cmd]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            logger.debug("Failed to spawn %s: %s", argv[0], exc)
+            return -1, b"", str(exc)
+
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Root binary command timed out after %.1fs: %s", timeout, cmd)
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+            return -1, b"", f"Command timed out after {timeout}s"
+
+        stderr = stderr_b.decode("utf-8", errors="replace").strip()
+        return proc.returncode if proc.returncode is not None else -1, stdout_b, stderr
 
     async def is_process_running(self, package: str) -> bool:
         """Return True if the given Android package has a running process."""
@@ -250,70 +337,183 @@ class AndroidController:
         logger.warning("All launch tiers failed for %s: %s", package, last_error)
         return False, last_error
 
+    async def _reap_hung_screencap(self) -> None:
+        """Kill any orphaned /system/bin/screencap processes left behind after a timeout."""
+        await self.run_root("pkill -9 screencap 2>/dev/null || true", timeout=5.0)
+
+    async def _ensure_display_awake(self) -> bool:
+        """Wake the display only when dumpsys reports it is asleep, dozing, or off."""
+        rc, out, _ = await self.run_root(
+            "dumpsys power | grep -E 'mWakefulness=|Display Power:'",
+            timeout=5.0,
+        )
+        if rc != 0 or not out:
+            rc, out, _ = await self.run_root(
+                "dumpsys display | grep -E 'mScreenState=|Display State='",
+                timeout=5.0,
+            )
+
+        lower = (out or "").lower()
+        is_asleep = any(
+            token in lower
+            for token in (
+                "mwakefulness=asleep",
+                "mwakefulness=dozing",
+                "state=off",
+                "mscreenstate=off",
+            )
+        )
+        if not is_asleep:
+            return False
+
+        logger.info("Display appears asleep/dozing before screenshot; waking screen")
+        await self.run_root(
+            "svc power stayon true; input keyevent KEYCODE_WAKEUP",
+            timeout=5.0,
+        )
+        await asyncio.sleep(0.3)
+        return True
+
+    async def _cleanup_stale_screenshots(self) -> None:
+        """Remove stale temp screenshot files (>10 min old) in Termux tmp and /data/local/tmp."""
+        removed_local = await asyncio.to_thread(_cleanup_local_temp_shots)
+        if removed_local:
+            logger.debug("Pruned %d stale local temp screenshot(s)", removed_local)
+
+        cleanup_cmd = (
+            "find /data/local/tmp -maxdepth 1 "
+            "\\( -name 'rowatch_cap_*.png' -o -name 'rowatch_shot_*.png' \\) "
+            "-type f -mmin +10 -delete 2>/dev/null || "
+            "find /data/local/tmp -maxdepth 1 "
+            "\\( -name 'rowatch_cap_*.png' -o -name 'rowatch_shot_*.png' \\) "
+            "-type f -mmin +10 -exec rm -f {} + 2>/dev/null || true"
+        )
+        await self.run_root(cleanup_cmd, timeout=10.0)
+
     async def capture_screenshot(
         self, shot_dir: str = "/sdcard/.rowatch_shots"
     ) -> Optional[str]:
-        """Capture a PNG screenshot via screencap, verify PNG header, and prune >24h files."""
-        clean_dir = shot_dir.rstrip("/") or "/sdcard/.rowatch_shots"
-        q_dir = shlex.quote(clean_dir)
+        """Capture a PNG screenshot using a multi-tier pipeline with validation and cleanup.
 
+        Tiers:
+        1. /data/local/tmp staging -> copy to Termux tempdir -> chmod 644 -> remove staging.
+        2. Direct binary stdout pipe from ``/system/bin/screencap -p`` into Termux tempdir.
+        3. Fallback to ``shot_dir`` (if configured) with immediate cleanup of intermediate files.
+        """
+        await self._cleanup_stale_screenshots()
+        await self._ensure_display_awake()
+
+        cap_id = uuid.uuid4().hex
+        temp_dir = tempfile.gettempdir()
+
+        # --- Tier 1: /data/local/tmp staging -> Termux temp file (avoids /sdcard FUSE) ---
+        staging_path = f"/data/local/tmp/rowatch_cap_{cap_id}.png"
+        local_path = os.path.join(temp_dir, f"rowatch_shot_{cap_id}.png")
+        q_staging = shlex.quote(staging_path)
+        q_local = shlex.quote(local_path)
+
+        tier1_cmd = (
+            f"/system/bin/screencap -p {q_staging} "
+            f"&& cp {q_staging} {q_local} "
+            f"&& chmod 644 {q_local}; "
+            f"_rc=$?; rm -f {q_staging}; exit $_rc"
+        )
+        rc, _, err = await self.run_root(tier1_cmd, timeout=20.0)
+        if rc == 0 and _is_valid_png_file(local_path):
+            return local_path
+
+        logger.warning(
+            "Screenshot Tier 1 (/data/local/tmp) failed (rc=%s): %s",
+            rc,
+            err or "invalid or empty PNG output",
+        )
+        _safe_unlink(local_path)
+        if rc == -1 and "timed out" in err.lower():
+            await self._reap_hung_screencap()
+
+        # --- Tier 2: Direct binary stdout pipe from /system/bin/screencap -p ---
+        pipe_path = os.path.join(temp_dir, f"rowatch_shot_{uuid.uuid4().hex}.png")
+        rc_b, stdout_b, err_b = await self.run_root_bytes(
+            "/system/bin/screencap -p", timeout=20.0
+        )
+        if rc_b == 0 and _is_valid_png_bytes(stdout_b):
+            try:
+                await asyncio.to_thread(Path(pipe_path).write_bytes, stdout_b)
+                if _is_valid_png_file(pipe_path):
+                    return pipe_path
+            except OSError as exc:
+                logger.warning(
+                    "Screenshot Tier 2 (stdout pipe) failed writing %s: %s",
+                    pipe_path,
+                    exc,
+                )
+            _safe_unlink(pipe_path)
+        else:
+            logger.warning(
+                "Screenshot Tier 2 (stdout pipe) failed (rc=%s, bytes=%d): %s",
+                rc_b,
+                len(stdout_b),
+                err_b or "invalid or empty PNG stream",
+            )
+            if rc_b == -1 and "timed out" in err_b.lower():
+                await self._reap_hung_screencap()
+
+        # --- Tier 3: Fallback to configured shot_dir (e.g. /sdcard/.rowatch_shots) ---
+        clean_dir = (shot_dir or "").strip().rstrip("/")
+        if not clean_dir:
+            logger.warning("Screenshot Tier 3 skipped: no shot_dir configured")
+            return None
+
+        q_dir = shlex.quote(clean_dir)
         await self.run_root(f"mkdir -p {q_dir}", timeout=10.0)
-        # Prune screenshots older than 24 hours (1440 minutes)
         await self.run_root(
-            f"find {q_dir} -maxdepth 1 -name 'shot_*.png' -type f -mmin +1440 -delete",
+            f"find {q_dir} -maxdepth 1 -name 'shot_*.png' -type f -mmin +10 -delete 2>/dev/null "
+            f"|| find {q_dir} -maxdepth 1 -name 'shot_*.png' -type f -mmin +10 -exec rm -f {{}} + 2>/dev/null "
+            f"|| true",
             timeout=10.0,
         )
 
-        shot_path = f"{clean_dir}/shot_{int(time.time())}.png"
+        shot_path = f"{clean_dir}/shot_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
         q_path = shlex.quote(shot_path)
 
-        rc, _, err = await self.run_root(
-            f"/system/bin/screencap -p {q_path}", timeout=20.0
+        rc3, _, err3 = await self.run_root(
+            f"/system/bin/screencap -p {q_path} && chmod 644 {q_path}",
+            timeout=20.0,
         )
-        if rc != 0:
-            logger.warning("screencap failed (rc=%s): %s", rc, err)
-            return None
-
-        # Make readable by Termux user if needed
-        await self.run_root(f"chmod 644 {q_path}", timeout=5.0)
-
-        # Validate 8-byte PNG magic header and ensure Termux can read the file
-        final_path = shot_path
-        is_valid = False
-        try:
-            with open(shot_path, "rb") as fh:
-                header = fh.read(8)
-                is_valid = header == _PNG_MAGIC
-        except OSError as exc:
-            logger.debug(
-                "Could not read screenshot directly (%s); copying to temp via root",
-                exc,
+        if rc3 != 0:
+            logger.warning(
+                "Screenshot Tier 3 (%s) failed (rc=%s): %s",
+                clean_dir,
+                rc3,
+                err3 or "screencap exited non-zero",
             )
-            tmp_shot = os.path.join(
-                tempfile.gettempdir(), f"rowatch_shot_{uuid.uuid4().hex}.png"
-            )
-            q_tmp = shlex.quote(tmp_shot)
-            rc_cp, _, _ = await self.run_root(
-                f"cp {q_path} {q_tmp} && chmod 644 {q_tmp}", timeout=10.0
-            )
-            if rc_cp == 0:
-                try:
-                    with open(tmp_shot, "rb") as fh:
-                        header = fh.read(8)
-                        is_valid = header == _PNG_MAGIC
-                    if is_valid:
-                        final_path = tmp_shot
-                    else:
-                        os.unlink(tmp_shot)
-                except OSError:
-                    is_valid = False
-
-        if not is_valid:
-            logger.warning("Captured screenshot failed PNG header check: %s", shot_path)
             await self.run_root(f"rm -f {q_path}", timeout=5.0)
+            if rc3 == -1 and "timed out" in err3.lower():
+                await self._reap_hung_screencap()
             return None
 
-        return final_path
+        if _is_valid_png_file(shot_path):
+            return shot_path
+
+        # Direct read failed (e.g. FUSE permission); copy to Termux temp dir and remove shot_dir copy
+        tmp_shot = os.path.join(temp_dir, f"rowatch_shot_{uuid.uuid4().hex}.png")
+        q_tmp = shlex.quote(tmp_shot)
+        rc_cp, _, err_cp = await self.run_root(
+            f"cp {q_path} {q_tmp} && chmod 644 {q_tmp}; _rc=$?; rm -f {q_path}; exit $_rc",
+            timeout=10.0,
+        )
+        if rc_cp == 0 and _is_valid_png_file(tmp_shot):
+            return tmp_shot
+
+        logger.warning(
+            "Screenshot Tier 3 (%s) copy/validation failed (rc=%s): %s",
+            clean_dir,
+            rc_cp,
+            err_cp or "invalid or empty PNG output",
+        )
+        _safe_unlink(tmp_shot)
+        await self.run_root(f"rm -f {q_path}", timeout=5.0)
+        return None
 
     async def _read_proc_or_root(self, path: str) -> Optional[str]:
         """Read a /proc or /sys file directly, falling back to root cat on Android 10+ SELinux."""

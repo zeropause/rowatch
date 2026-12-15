@@ -9,7 +9,7 @@ import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Coroutine, Optional
 
 from rowatch.android import AndroidController
 from rowatch.config import AppConfig, load_config
@@ -108,6 +108,23 @@ class PidLockFile:
             logger.debug("Failed to remove PID lockfile %s: %s", self.path, exc)
 
 
+def make_alert_handler(
+    get_bot: Callable[[], Optional[RoWatchTelegramBot]],
+) -> Callable[[str, str, str], Coroutine[Any, Any, None]]:
+    """Create a watchdog alert callback that NEVER sends extra Telegram messages.
+
+    All watchdog/restart/error events are recorded into the single persistent
+    panel's rolling event history and trigger an in-place panel refresh.
+    """
+
+    async def on_alert(level: str, title: str, message: str) -> None:
+        active_bot = get_bot()
+        if active_bot is not None:
+            active_bot.record_event(f"{title}: {message}", level=level)
+
+    return on_alert
+
+
 async def run_app(config: AppConfig) -> int:
     """Wire up all RoWatch components and run until SIGINT/SIGTERM."""
     shutdown_event = asyncio.Event()
@@ -142,11 +159,7 @@ async def run_app(config: AppConfig) -> int:
     notifier = TelegramNotifier(config)
     bot: Optional[RoWatchTelegramBot] = None
 
-    async def on_alert(level: str, title: str, message: str) -> None:
-        if bot is not None:
-            bot.record_event(f"{title}: {message}")
-        if notifier.enabled and level.lower() in ("error", "warning"):
-            await notifier.send_alert(level=level, title=title, message=message)
+    on_alert = make_alert_handler(lambda: bot)
 
     async def on_state_change() -> None:
         if bot is not None:
@@ -165,23 +178,25 @@ async def run_app(config: AppConfig) -> int:
         logger.info("Restoring persisted paused watchdog state.")
         watchdog.pause_all()
 
+    if config.telegram.bot_token:
+        bot = RoWatchTelegramBot(
+            config=config,
+            android=android,
+            watchdog=watchdog,
+            state_store=state_store,
+            notifier=notifier,
+        )
+    else:
+        logger.warning(
+            "TELEGRAM_BOT_TOKEN is empty; running in headless watchdog-only mode."
+        )
+
     try:
         await watchdog.start()
         logger.info("Watchdog background loop started.")
 
-        if config.telegram.bot_token:
-            bot = RoWatchTelegramBot(
-                config=config,
-                android=android,
-                watchdog=watchdog,
-                state_store=state_store,
-                notifier=notifier,
-            )
+        if bot is not None:
             await bot.start()
-        else:
-            logger.warning(
-                "TELEGRAM_BOT_TOKEN is empty; running in headless watchdog-only mode."
-            )
 
         await shutdown_event.wait()
         return 0

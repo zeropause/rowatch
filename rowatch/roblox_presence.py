@@ -8,10 +8,13 @@ import os
 import shlex
 import sqlite3
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from enum import IntEnum
-from typing import Optional
+from typing import Any, Optional
 
 import aiohttp
 
@@ -46,6 +49,40 @@ class PresenceResult:
     root_place_id: Optional[int] = None
     game_id: Optional[str] = None
     error: Optional[str] = None
+    auth_failed: bool = False
+
+
+def _parse_retry_after(
+    headers: Any,
+    default_sec: float = 30.0,
+    max_sec: float = 300.0,
+) -> float:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date), clamped safely."""
+    if not headers or not hasattr(headers, "get"):
+        return default_sec
+
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return default_sec
+
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return default_sec
+
+    try:
+        seconds = float(raw_str)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return default_sec
+
+    if seconds <= 0:
+        return 1.0
+    return min(max(seconds, 1.0), max_sec)
 
 
 def parse_cookie_from_sqlite(db_path: str) -> Optional[str]:
@@ -152,17 +189,44 @@ class RobloxPresenceClient:
     ) -> None:
         self._session = session
         self._owns_session = session is None
+        self._connector: Optional[aiohttp.TCPConnector] = None
         self._timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        self._rate_limited_until: float = 0.0
+        self.cookie_refresh_needed: bool = False
+
+    @property
+    def rate_limit_remaining_sec(self) -> float:
+        """Return remaining seconds of active HTTP 429 rate-limit backoff."""
+        return max(0.0, self._rate_limited_until - time.monotonic())
+
+    def clear_cookie_refresh_flag(self) -> None:
+        """Reset the cookie re-extraction trigger flag."""
+        self.cookie_refresh_needed = False
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=self._timeout)
+            connector = aiohttp.TCPConnector(
+                ttl_dns_cache=60,
+                enable_cleanup_closed=True,
+            )
+            self._connector = connector
+            self._session = aiohttp.ClientSession(
+                timeout=self._timeout,
+                connector=connector,
+            )
             self._owns_session = True
         return self._session
 
     async def get_authenticated_user(self, cookie: str) -> Optional[tuple[int, str]]:
         """Resolve (user_id, username) for a .ROBLOSECURITY cookie."""
         if not cookie:
+            return None
+
+        remaining = self.rate_limit_remaining_sec
+        if remaining > 0:
+            logger.debug(
+                "Skipping Roblox auth lookup; rate limited for %.1fs more", remaining
+            )
             return None
 
         session = await self._get_session()
@@ -175,16 +239,28 @@ class RobloxPresenceClient:
                 _AUTH_URL, headers=headers, timeout=self._timeout
             ) as resp:
                 if resp.status == 200:
+                    self.cookie_refresh_needed = False
                     data = await resp.json(content_type=None)
                     uid = data.get("id")
                     name = data.get("name")
                     if uid is not None and name is not None:
                         return int(uid), str(name)
                     return None
-                if resp.status == 401:
-                    logger.warning("Roblox cookie is invalid or expired (HTTP 401)")
+                if resp.status in (401, 403):
+                    self.cookie_refresh_needed = True
+                    logger.warning(
+                        "Roblox cookie is invalid or expired (HTTP %s); "
+                        "marking for cookie re-extraction",
+                        resp.status,
+                    )
                 elif resp.status == 429:
-                    logger.warning("Roblox auth endpoint rate limited (HTTP 429)")
+                    retry_after = _parse_retry_after(getattr(resp, "headers", None))
+                    self._rate_limited_until = time.monotonic() + retry_after
+                    logger.warning(
+                        "Roblox auth endpoint rate limited (HTTP 429); "
+                        "backing off for %.0fs",
+                        retry_after,
+                    )
                 else:
                     logger.warning("Roblox auth lookup failed: HTTP %s", resp.status)
                 return None
@@ -207,6 +283,20 @@ class RobloxPresenceClient:
 
         unique_ids = list(dict.fromkeys(int(uid) for uid in user_ids))
         results: dict[int, PresenceResult] = {}
+
+        remaining = self.rate_limit_remaining_sec
+        if remaining > 0:
+            err_msg = f"HTTP 429 rate limited (retry in {int(remaining) + 1}s)"
+            logger.debug("Skipping Roblox Presence API call: %s", err_msg)
+            for uid in unique_ids:
+                results[uid] = PresenceResult(
+                    user_id=uid,
+                    username=None,
+                    presence_type=PresenceType.UNKNOWN,
+                    error=err_msg,
+                )
+            return results
+
         session = await self._get_session()
 
         headers = {
@@ -226,15 +316,38 @@ class RobloxPresenceClient:
                     timeout=self._timeout,
                 ) as resp:
                     if resp.status == 429:
-                        logger.warning("Roblox Presence API rate limited (HTTP 429)")
-                        for uid in chunk:
+                        retry_after = _parse_retry_after(getattr(resp, "headers", None))
+                        self._rate_limited_until = time.monotonic() + retry_after
+                        err_msg = f"HTTP 429 rate limited (retry after {int(retry_after)}s)"
+                        logger.warning("Roblox Presence API rate limited: %s", err_msg)
+                        for uid in unique_ids[i:]:
                             results[uid] = PresenceResult(
                                 user_id=uid,
                                 username=None,
                                 presence_type=PresenceType.UNKNOWN,
-                                error="HTTP 429 rate limited",
+                                error=err_msg,
                             )
-                        continue
+                        break
+
+                    if resp.status in (401, 403):
+                        auth_failed = bool(cookie)
+                        if auth_failed:
+                            self.cookie_refresh_needed = True
+                        err_msg = f"HTTP {resp.status}"
+                        logger.warning(
+                            "Roblox Presence API auth failed (%s)%s",
+                            err_msg,
+                            "; marking for cookie re-extraction" if auth_failed else "",
+                        )
+                        for uid in unique_ids[i:]:
+                            results[uid] = PresenceResult(
+                                user_id=uid,
+                                username=None,
+                                presence_type=PresenceType.UNKNOWN,
+                                error=err_msg,
+                                auth_failed=auth_failed,
+                            )
+                        break
 
                     if resp.status != 200:
                         err_msg = f"HTTP {resp.status}"
@@ -247,6 +360,9 @@ class RobloxPresenceClient:
                                 error=err_msg,
                             )
                         continue
+
+                    if cookie:
+                        self.cookie_refresh_needed = False
 
                     payload = await resp.json(content_type=None)
                     entries = payload.get("userPresences", []) if isinstance(payload, dict) else []
@@ -315,3 +431,6 @@ class RobloxPresenceClient:
         """Close the underlying aiohttp session if owned by this client."""
         if self._owns_session and self._session is not None and not self._session.closed:
             await self._session.close()
+        if self._connector is not None and not self._connector.closed:
+            await self._connector.close()
+            self._connector = None

@@ -14,8 +14,9 @@ MAX_LOG_BYTES=1048576
 
 # Rotate debug log if larger than 1MB
 if [ -f "$DEBUG_LOG" ]; then
-    LOG_SIZE=$(wc -c < "$DEBUG_LOG" 2>/dev/null || echo 0)
-    if [ "$LOG_SIZE" -ge "$MAX_LOG_BYTES" ]; then
+    LOG_SIZE=$(wc -c < "$DEBUG_LOG" 2>/dev/null | tr -d '[:space:]')
+    LOG_SIZE="${LOG_SIZE:-0}"
+    if [ "$LOG_SIZE" -ge "$MAX_LOG_BYTES" ] 2>/dev/null; then
         mv -f "$DEBUG_LOG" "${DEBUG_LOG}.old" 2>/dev/null || : > "$DEBUG_LOG"
     fi
 fi
@@ -92,8 +93,11 @@ if [ ! -x "$RUN_SCRIPT" ]; then
     fi
 fi
 
-# Resolve Termux UID/GID so files created by RoWatch stay owned by Termux user
-TERMUX_UID=$(stat -c '%u' "$TERMUX_HOME" 2>/dev/null || echo "")
+# Ensure a valid writable TMPDIR exists for Python / SQLite temp copies
+ROWATCH_TMPDIR="$TERMUX_PREFIX/tmp"
+if [ ! -d "$ROWATCH_TMPDIR" ]; then
+    mkdir -p "$ROWATCH_TMPDIR" 2>/dev/null || ROWATCH_TMPDIR="/data/local/tmp"
+fi
 
 log "Launching $RUN_SCRIPT in clean Termux environment..."
 
@@ -104,15 +108,27 @@ if [ ! -x "$BASH_BIN" ]; then
     BASH_BIN="$(command -v bash 2>/dev/null || echo /system/bin/sh)"
 fi
 
-nohup env -i \
-    HOME="$TERMUX_HOME" \
-    PREFIX="$TERMUX_PREFIX" \
-    PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
-    LD_LIBRARY_PATH="$TERMUX_PREFIX/lib" \
-    TMPDIR="$TERMUX_PREFIX/tmp" \
-    LANG="C.UTF-8" \
-    ROWATCH_DIR="$ROWATCH_DIR" \
-    "$BASH_BIN" "$RUN_SCRIPT" >> "$DEBUG_LOG" 2>&1 &
+if command -v nohup >/dev/null 2>&1; then
+    nohup env -i \
+        HOME="$TERMUX_HOME" \
+        PREFIX="$TERMUX_PREFIX" \
+        PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
+        LD_LIBRARY_PATH="$TERMUX_PREFIX/lib" \
+        TMPDIR="$ROWATCH_TMPDIR" \
+        LANG="C.UTF-8" \
+        ROWATCH_DIR="$ROWATCH_DIR" \
+        "$BASH_BIN" "$RUN_SCRIPT" </dev/null >> "$DEBUG_LOG" 2>&1 &
+else
+    env -i \
+        HOME="$TERMUX_HOME" \
+        PREFIX="$TERMUX_PREFIX" \
+        PATH="$TERMUX_PREFIX/bin:$TERMUX_PREFIX/bin/applets:/system/bin:/system/xbin:/sbin:/debug_ramdisk" \
+        LD_LIBRARY_PATH="$TERMUX_PREFIX/lib" \
+        TMPDIR="$ROWATCH_TMPDIR" \
+        LANG="C.UTF-8" \
+        ROWATCH_DIR="$ROWATCH_DIR" \
+        "$BASH_BIN" "$RUN_SCRIPT" </dev/null >> "$DEBUG_LOG" 2>&1 &
+fi
 
 SUPERVISOR_PID=$!
 log "RoWatch supervisor launched with PID=$SUPERVISOR_PID."

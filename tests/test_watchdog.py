@@ -10,7 +10,7 @@ import pytest
 
 from rowatch.config import AppConfig, InstanceConfig, TelegramConfig, WatchdogConfig
 from rowatch.roblox_presence import PresenceResult, PresenceType
-from rowatch.watchdog import InstanceState, WatchdogManager
+from rowatch.watchdog import InstanceState, InstanceStatus, WatchdogManager
 
 
 def _make_config(
@@ -187,3 +187,132 @@ class TestWatchdogManager:
         await manager.check_once()
 
         assert _get_instance_state(manager).consecutive_failures >= 1
+
+    @pytest.mark.asyncio
+    async def test_last_healthy_ts_and_uptime_since_launch_tracking(self) -> None:
+        cfg = _make_config(fail_threshold=3)
+        android = _make_mock_android(process_alive=True)
+        presence = _make_mock_presence(PresenceType.IN_GAME)
+        manager = WatchdogManager(cfg, android=android, presence_client=presence)
+
+        state = _get_instance_state(manager)
+        assert state.last_healthy_ts == 0.0
+        assert state.uptime_since_launch == 0.0
+
+        await manager.check_once()
+        assert state.status == InstanceStatus.HEALTHY
+        assert state.last_healthy_ts > 0.0
+
+        state.last_launch_ts = time.time() - 42.0
+        assert 40.0 <= state.uptime_since_launch <= 50.0
+
+    @pytest.mark.asyncio
+    async def test_cookie_refresh_on_presence_auth_failure_retries_once(self) -> None:
+        cfg = _make_config(fail_threshold=3)
+        cfg.watchdog.extract_cookies_from_root = True
+        android = _make_mock_android(process_alive=True)
+
+        presence = MagicMock()
+        presence.cookie_refresh_needed = True
+        presence.clear_cookie_refresh_flag = MagicMock(
+            side_effect=lambda: setattr(presence, "cookie_refresh_needed", False)
+        )
+        presence.get_presences = AsyncMock(
+            side_effect=[
+                {
+                    1001: PresenceResult(
+                        user_id=1001,
+                        presence_type=PresenceType.UNKNOWN,
+                        error="HTTP 401",
+                        auth_failed=True,
+                    )
+                },
+                {
+                    1001: PresenceResult(
+                        user_id=1001,
+                        presence_type=PresenceType.IN_GAME,
+                        last_location="InGame",
+                        place_id=2753915549,
+                    )
+                },
+            ]
+        )
+
+        extractor = MagicMock()
+        extractor.extract_cookie = AsyncMock(return_value="FRESH_COOKIE")
+
+        manager = WatchdogManager(
+            cfg,
+            android=android,
+            presence_client=presence,
+            cookie_extractor=extractor,
+        )
+
+        await manager.check_once()
+
+        extractor.extract_cookie.assert_awaited_once_with("com.mangcut.rulod")
+        assert presence.get_presences.await_count == 2
+        assert presence.get_presences.await_args_list[1].kwargs["cookie"] == "FRESH_COOKIE"
+        state = _get_instance_state(manager)
+        assert state.status == InstanceStatus.HEALTHY
+        assert state.consecutive_failures == 0
+
+    @pytest.mark.asyncio
+    async def test_check_once_isolates_unexpected_exception_from_single_instance(
+        self,
+    ) -> None:
+        cfg = _make_config(fail_threshold=3)
+        cfg.instances.append(
+            InstanceConfig(
+                package="com.roblox.good",
+                label="R1-TEST-2",
+                user_id=1002,
+                cookie="FAKE_COOKIE_2",
+            )
+        )
+
+        android = _make_mock_android(process_alive=True)
+
+        async def _fake_is_running(pkg: str) -> bool:
+            if pkg == "com.mangcut.rulod":
+                raise RuntimeError("su shell crashed")
+            return True
+
+        android.is_process_running = AsyncMock(side_effect=_fake_is_running)
+
+        presence = MagicMock()
+        presence.cookie_refresh_needed = False
+        presence.get_presences = AsyncMock(
+            return_value={
+                1002: PresenceResult(
+                    user_id=1002,
+                    presence_type=PresenceType.IN_GAME,
+                    last_location="InGame",
+                )
+            }
+        )
+
+        manager = WatchdogManager(cfg, android=android, presence_client=presence)
+        await manager.check_once()
+
+        bad_state = _get_instance_state(manager, "com.mangcut.rulod")
+        good_state = _get_instance_state(manager, "com.roblox.good")
+        assert "su shell crashed" in bad_state.last_error
+        assert good_state.status == InstanceStatus.HEALTHY
+        assert good_state.last_healthy_ts > 0.0
+
+    @pytest.mark.asyncio
+    async def test_reconnect_instance_exception_transitions_to_cooldown(self) -> None:
+        cfg = _make_config(fail_threshold=2, cooldown_base_sec=30)
+        android = _make_mock_android(process_alive=False)
+        android.launch_roblox = AsyncMock(side_effect=RuntimeError("am start boom"))
+        presence = _make_mock_presence(PresenceType.OFFLINE)
+
+        manager = WatchdogManager(cfg, android=android, presence_client=presence)
+        ok, detail = await manager.reconnect_instance("com.mangcut.rulod", reason="test")
+
+        assert ok is False
+        assert "am start boom" in detail
+        state = _get_instance_state(manager)
+        assert state.status == InstanceStatus.COOLDOWN
+        assert state.cooldown_until_ts > time.time()

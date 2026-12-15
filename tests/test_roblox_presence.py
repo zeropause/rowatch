@@ -59,9 +59,15 @@ def _create_chromium_cookies_db(db_path: Path, rows: list[tuple[str, str, str, b
 class _MockAiohttpResponse:
     """Async context manager mocking an aiohttp.ClientResponse."""
 
-    def __init__(self, status: int, payload: Any) -> None:
+    def __init__(
+        self,
+        status: int,
+        payload: Any,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status = status
         self._payload = payload
+        self.headers = headers or {}
 
     async def json(self, **_kwargs: Any) -> Any:
         return self._payload
@@ -227,3 +233,112 @@ class TestRobloxPresenceClient:
 
         assert presences[1002].presence_type == PresenceType.ONLINE
         assert presences[1003].presence_type == PresenceType.OFFLINE
+
+    @pytest.mark.asyncio
+    async def test_get_presences_429_respects_retry_after_and_skips_subsequent_calls(
+        self,
+    ) -> None:
+        mock_resp = _MockAiohttpResponse(
+            status=429,
+            payload={"errors": [{"code": 0, "message": "TooManyRequests"}]},
+            headers={"Retry-After": "45"},
+        )
+        mock_session = _make_mock_session(post_response=mock_resp)
+
+        client = RobloxPresenceClient(session=mock_session)
+        first = await client.get_presences([1001, 1002], cookie="FAKE_COOKIE")
+
+        assert first[1001].presence_type == PresenceType.UNKNOWN
+        assert first[1001].error is not None and "429" in first[1001].error
+        assert client.rate_limit_remaining_sec > 30.0
+        assert mock_session.post.call_count == 1
+
+        # Immediate second call must be skipped locally without hitting the network
+        second = await client.get_presences([1001], cookie="FAKE_COOKIE")
+        assert mock_session.post.call_count == 1
+        assert second[1001].presence_type == PresenceType.UNKNOWN
+        assert second[1001].error is not None and "429" in second[1001].error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [401, 403])
+    async def test_get_presences_auth_failure_sets_and_clears_cookie_refresh_flag(
+        self, status_code: int
+    ) -> None:
+        auth_err_resp = _MockAiohttpResponse(status=status_code, payload={})
+        ok_resp = _MockAiohttpResponse(
+            status=200,
+            payload={
+                "userPresences": [
+                    {"userId": 1001, "userPresenceType": 2, "lastLocation": "InGame"}
+                ]
+            },
+        )
+        mock_session = _make_mock_session()
+        mock_session.post = MagicMock(side_effect=[auth_err_resp, ok_resp])
+
+        client = RobloxPresenceClient(session=mock_session)
+        assert client.cookie_refresh_needed is False
+
+        failed = await client.get_presences([1001], cookie="EXPIRED_COOKIE")
+        assert client.cookie_refresh_needed is True
+        assert failed[1001].auth_failed is True
+        assert failed[1001].presence_type == PresenceType.UNKNOWN
+
+        recovered = await client.get_presences([1001], cookie="FRESH_COOKIE")
+        assert client.cookie_refresh_needed is False
+        assert recovered[1001].presence_type == PresenceType.IN_GAME
+        assert recovered[1001].auth_failed is False
+
+    @pytest.mark.asyncio
+    async def test_get_authenticated_user_401_sets_cookie_refresh_and_429_backs_off(
+        self,
+    ) -> None:
+        resp_401 = _MockAiohttpResponse(status=401, payload={})
+        resp_429 = _MockAiohttpResponse(
+            status=429, payload={}, headers={"Retry-After": "25"}
+        )
+        mock_session = _make_mock_session()
+        mock_session.get = MagicMock(side_effect=[resp_401, resp_429])
+
+        client = RobloxPresenceClient(session=mock_session)
+        assert await client.get_authenticated_user("OLD") is None
+        assert client.cookie_refresh_needed is True
+
+        client.clear_cookie_refresh_flag()
+        assert client.cookie_refresh_needed is False
+
+        assert await client.get_authenticated_user("NEW") is None
+        assert client.rate_limit_remaining_sec > 10.0
+        assert mock_session.get.call_count == 2
+
+        # Subsequent call during rate-limit window does not hit network
+        assert await client.get_authenticated_user("NEW") is None
+        assert mock_session.get.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_client_session_uses_tcp_connector_with_dns_ttl_and_cleanup(
+        self,
+    ) -> None:
+        mock_connector = MagicMock()
+        mock_connector.closed = False
+        mock_connector.close = AsyncMock()
+        mock_session = _make_mock_session(
+            get_response=_MockAiohttpResponse(
+                status=200, payload={"id": 1, "name": "Tester"}
+            )
+        )
+
+        with (
+            patch("aiohttp.TCPConnector", return_value=mock_connector) as conn_cls,
+            patch("aiohttp.ClientSession", return_value=mock_session) as sess_cls,
+        ):
+            client = RobloxPresenceClient()
+            user = await client.get_authenticated_user("COOKIE")
+            await client.close()
+
+        assert user == (1, "Tester")
+        conn_cls.assert_called_once_with(
+            ttl_dns_cache=60, enable_cleanup_closed=True
+        )
+        assert sess_cls.call_args.kwargs["connector"] is mock_connector
+        mock_connector.close.assert_awaited_once()

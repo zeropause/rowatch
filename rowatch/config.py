@@ -71,6 +71,8 @@ class AppConfig:
 def _parse_optional_int(value: Any, field_name: str) -> Optional[int]:
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid integer for '{field_name}': {value!r}")
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
@@ -80,6 +82,8 @@ def _parse_optional_int(value: Any, field_name: str) -> Optional[int]:
 def _parse_int(value: Any, field_name: str, default: int = 0) -> int:
     if value is None or value == "":
         return default
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid integer for '{field_name}': {value!r}")
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
@@ -303,13 +307,11 @@ def load_config(config_path: str = "config.json", env_path: str = ".env") -> App
     instances = _parse_instances(data.get("instances", []))
     watchdog = _parse_watchdog(data.get("watchdog"))
     telegram = _parse_telegram(data.get("telegram"))
-    log_dir = str(data.get("log_dir", defaults.log_dir) or defaults.log_dir).strip()
-    state_file = str(
-        data.get("state_file", defaults.state_file) or defaults.state_file
-    ).strip()
-    screenshot_dir = str(
-        data.get("screenshot_dir", defaults.screenshot_dir) or defaults.screenshot_dir
-    ).strip()
+    log_dir = str(data.get("log_dir") or "").strip() or defaults.log_dir
+    state_file = str(data.get("state_file") or "").strip() or defaults.state_file
+    screenshot_dir = (
+        str(data.get("screenshot_dir") or "").strip() or defaults.screenshot_dir
+    )
 
     # Environment variable overrides (only when non-empty)
     env_bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()

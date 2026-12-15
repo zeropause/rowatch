@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
-from rowatch.android import AndroidController
+from rowatch.android import (
+    AndroidController,
+    _PNG_MAGIC,
+    _cleanup_local_temp_shots,
+    _is_valid_png_bytes,
+    _is_valid_png_file,
+)
 from rowatch.config import (
     AppConfig,
     InstanceConfig,
@@ -206,3 +215,248 @@ class TestAndroidController:
 
         assert result is True
         assert ctrl.run_root.await_count >= 2
+
+
+class TestScreenshotCapture:
+    """Tests for multi-tier screenshot capture, PNG validation, cleanup, and wake checks."""
+
+    @staticmethod
+    def _valid_png_bytes() -> bytes:
+        return _PNG_MAGIC + b"\x00" * 256
+
+    def test_png_validation_helpers(self, tmp_path: Path) -> None:
+        valid_bytes = self._valid_png_bytes()
+        assert _is_valid_png_bytes(valid_bytes) is True
+        # Too small (<= 100 bytes)
+        assert _is_valid_png_bytes(_PNG_MAGIC + b"\x00" * 50) is False
+        # Wrong magic header
+        assert _is_valid_png_bytes(b"BADHEAD!" + b"\x00" * 200) is False
+
+        good_file = tmp_path / "good.png"
+        good_file.write_bytes(valid_bytes)
+        assert _is_valid_png_file(str(good_file)) is True
+
+        tiny_file = tmp_path / "tiny.png"
+        tiny_file.write_bytes(_PNG_MAGIC + b"\x00" * 10)
+        assert _is_valid_png_file(str(tiny_file)) is False
+
+        bad_file = tmp_path / "bad.png"
+        bad_file.write_bytes(b"NOT_A_PNG" + b"\x00" * 200)
+        assert _is_valid_png_file(str(bad_file)) is False
+
+        assert _is_valid_png_file(str(tmp_path / "missing.png")) is False
+
+    def test_cleanup_local_temp_shots_removes_only_stale_rowatch_pngs(
+        self, tmp_path: Path
+    ) -> None:
+        old_time = time.time() - 900  # 15 minutes ago
+
+        stale_shot = tmp_path / "rowatch_shot_old.png"
+        stale_cap = tmp_path / "rowatch_cap_old.png"
+        fresh_shot = tmp_path / "rowatch_shot_fresh.png"
+        unrelated = tmp_path / "other_app.png"
+
+        for f in (stale_shot, stale_cap, fresh_shot, unrelated):
+            f.write_bytes(self._valid_png_bytes())
+
+        os.utime(stale_shot, (old_time, old_time))
+        os.utime(stale_cap, (old_time, old_time))
+        os.utime(unrelated, (old_time, old_time))
+
+        removed = _cleanup_local_temp_shots(temp_dir=str(tmp_path), max_age_sec=600)
+
+        assert removed == 2
+        assert not stale_shot.exists()
+        assert not stale_cap.exists()
+        assert fresh_shot.exists()
+        assert unrelated.exists()
+
+    @pytest.mark.asyncio
+    async def test_ensure_display_awake_noop_when_already_awake(self) -> None:
+        ctrl = AndroidController()
+        ctrl.run_root = AsyncMock(
+            return_value=(0, "  mWakefulness=Awake\n  Display Power: state=ON", "")
+        )  # type: ignore[method-assign]
+
+        woke = await ctrl._ensure_display_awake()
+
+        assert woke is False
+        assert ctrl.run_root.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_ensure_display_awake_wakes_when_asleep_or_dozing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("rowatch.android.asyncio.sleep", AsyncMock())
+
+        for state_line in ("mWakefulness=Asleep", "mWakefulness=Dozing"):
+            ctrl = AndroidController()
+            ctrl.run_root = AsyncMock(
+                side_effect=[
+                    (0, f"  {state_line}", ""),
+                    (0, "", ""),
+                ]
+            )  # type: ignore[method-assign]
+
+            woke = await ctrl._ensure_display_awake()
+
+            assert woke is True
+            wake_cmd = ctrl.run_root.await_args_list[1].args[0]
+            assert "svc power stayon true" in wake_cmd
+            assert "KEYCODE_WAKEUP" in wake_cmd
+
+    @pytest.mark.asyncio
+    async def test_ensure_display_awake_falls_back_to_dumpsys_display(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("rowatch.android.asyncio.sleep", AsyncMock())
+        ctrl = AndroidController()
+        ctrl.run_root = AsyncMock(
+            side_effect=[
+                (1, "", ""),  # dumpsys power failed
+                (0, "mScreenState=OFF", ""),  # dumpsys display reports OFF
+                (0, "", ""),  # wake command
+            ]
+        )  # type: ignore[method-assign]
+
+        woke = await ctrl._ensure_display_awake()
+
+        assert woke is True
+        assert ctrl.run_root.await_count == 3
+        assert "dumpsys display" in ctrl.run_root.await_args_list[1].args[0]
+
+    @pytest.mark.asyncio
+    async def test_capture_screenshot_tier1_data_local_tmp_success(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+        ctrl = AndroidController()
+        valid_png = self._valid_png_bytes()
+        captured_cmds: list[str] = []
+
+        async def fake_run_root(cmd: str, timeout: float = 30.0) -> tuple[int, str, str]:
+            captured_cmds.append(cmd)
+            if "dumpsys power" in cmd:
+                return 0, "mWakefulness=Awake", ""
+            if "/data/local/tmp/rowatch_cap_" in cmd and "screencap -p" in cmd:
+                # Extract destination path in tmp_path and write valid PNG
+                for tok in cmd.split():
+                    cleaned = tok.strip("'\";")
+                    if cleaned.startswith(str(tmp_path)) and cleaned.endswith(".png"):
+                        Path(cleaned).write_bytes(valid_png)
+                        break
+                return 0, "", ""
+            return 0, "", ""
+
+        ctrl.run_root = AsyncMock(side_effect=fake_run_root)  # type: ignore[method-assign]
+        ctrl.run_root_bytes = AsyncMock()  # type: ignore[method-assign]
+
+        result = await ctrl.capture_screenshot("/sdcard/.rowatch_shots")
+
+        assert result is not None
+        assert Path(result).exists()
+        assert Path(result).parent == tmp_path
+        # Tier 2 stdout pipe should not have been called
+        ctrl.run_root_bytes.assert_not_awaited()
+        # Verify cleanup command for /data/local/tmp and rm -f of staging file in Tier 1
+        assert any("find /data/local/tmp" in c and "-mmin +10" in c for c in captured_cmds)
+        tier1_cmds = [c for c in captured_cmds if "/system/bin/screencap -p /data/local/tmp/" in c]
+        assert len(tier1_cmds) == 1
+        assert "rm -f /data/local/tmp/rowatch_cap_" in tier1_cmds[0]
+
+    @pytest.mark.asyncio
+    async def test_capture_screenshot_falls_back_to_tier2_stdout_pipe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+        ctrl = AndroidController()
+        valid_png = self._valid_png_bytes()
+        captured_cmds: list[str] = []
+
+        async def fake_run_root(cmd: str, timeout: float = 30.0) -> tuple[int, str, str]:
+            captured_cmds.append(cmd)
+            if "dumpsys power" in cmd:
+                return 0, "mWakefulness=Awake", ""
+            if "screencap -p /data/local/tmp/" in cmd:
+                return -1, "", "Command timed out after 20.0s"
+            return 0, "", ""
+
+        ctrl.run_root = AsyncMock(side_effect=fake_run_root)  # type: ignore[method-assign]
+        ctrl.run_root_bytes = AsyncMock(return_value=(0, valid_png, ""))  # type: ignore[method-assign]
+
+        result = await ctrl.capture_screenshot("/sdcard/.rowatch_shots")
+
+        assert result is not None
+        assert Path(result).read_bytes() == valid_png
+        ctrl.run_root_bytes.assert_awaited_once_with("/system/bin/screencap -p", timeout=20.0)
+        # Hung screencap should have been reaped after Tier 1 timeout
+        assert any("pkill -9 screencap" in c for c in captured_cmds)
+
+    @pytest.mark.asyncio
+    async def test_capture_screenshot_falls_back_to_tier3_shot_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        temp_dir = tmp_path / "tmp"
+        shot_dir = tmp_path / "shots"
+        temp_dir.mkdir()
+        shot_dir.mkdir()
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_dir))
+
+        ctrl = AndroidController()
+        valid_png = self._valid_png_bytes()
+
+        async def fake_run_root(cmd: str, timeout: float = 30.0) -> tuple[int, str, str]:
+            if "dumpsys power" in cmd:
+                return 0, "mWakefulness=Awake", ""
+            if "screencap -p /data/local/tmp/" in cmd:
+                return 1, "", "Permission denied"
+            if f"/system/bin/screencap -p" in cmd and str(shot_dir) in cmd:
+                for tok in cmd.split():
+                    cleaned = tok.strip("'\";")
+                    if cleaned.startswith(str(shot_dir)) and cleaned.endswith(".png"):
+                        Path(cleaned).write_bytes(valid_png)
+                        break
+                return 0, "", ""
+            return 0, "", ""
+
+        ctrl.run_root = AsyncMock(side_effect=fake_run_root)  # type: ignore[method-assign]
+        # Tier 2 returns corrupt non-PNG bytes
+        ctrl.run_root_bytes = AsyncMock(return_value=(0, b"CORRUPT" * 30, ""))  # type: ignore[method-assign]
+
+        result = await ctrl.capture_screenshot(str(shot_dir))
+
+        assert result is not None
+        assert Path(result).exists()
+        assert Path(result).parent == shot_dir
+        assert Path(result).read_bytes() == valid_png
+
+    @pytest.mark.asyncio
+    async def test_capture_screenshot_returns_none_when_all_tiers_invalid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+        ctrl = AndroidController()
+
+        async def fake_run_root(cmd: str, timeout: float = 30.0) -> tuple[int, str, str]:
+            if "dumpsys power" in cmd:
+                return 0, "mWakefulness=Awake", ""
+            if "screencap -p /data/local/tmp/" in cmd:
+                # Write truncated (<100 byte) PNG to verify rejection & cleanup
+                for tok in cmd.split():
+                    cleaned = tok.strip("'\";")
+                    if cleaned.startswith(str(tmp_path)) and cleaned.endswith(".png"):
+                        Path(cleaned).write_bytes(_PNG_MAGIC + b"\x00" * 10)
+                        break
+                return 0, "", ""
+            if "/system/bin/screencap -p" in cmd:
+                return 1, "", "FUSE transport endpoint is not connected"
+            return 0, "", ""
+
+        ctrl.run_root = AsyncMock(side_effect=fake_run_root)  # type: ignore[method-assign]
+        ctrl.run_root_bytes = AsyncMock(return_value=(0, _PNG_MAGIC + b"\x00" * 5, ""))  # type: ignore[method-assign]
+
+        result = await ctrl.capture_screenshot("/sdcard/.rowatch_shots")
+
+        assert result is None
+        # Ensure no invalid temp PNGs were left behind
+        assert list(tmp_path.glob("rowatch_shot_*.png")) == []

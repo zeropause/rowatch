@@ -56,10 +56,20 @@ class InstanceState:
     cooldown_until_ts: float = 0.0
     paused: bool = False
     last_error: str = ""
+    last_healthy_ts: float = 0.0
+
+    @property
+    def uptime_since_launch(self) -> float:
+        """Seconds elapsed since the last launch, or 0.0 if never launched."""
+        if self.last_launch_ts <= 0:
+            return 0.0
+        return max(0.0, time.time() - self.last_launch_ts)
 
 
 class WatchdogManager:
     """Coordinates health monitoring and serialized reconnects across Roblox instances."""
+
+    _COOKIE_REFRESH_COOLDOWN_SEC: float = 60.0
 
     def __init__(
         self,
@@ -99,6 +109,7 @@ class WatchdogManager:
         self._running = False
         self._stop_event = asyncio.Event()
         self._task: Optional[asyncio.Task[None]] = None
+        self._last_cookie_refresh_ts: float = 0.0
 
     async def start(self) -> None:
         """Start the background monitoring loop."""
@@ -161,6 +172,49 @@ class WatchdogManager:
         except Exception as exc:
             logger.warning("on_state_change callback failed: %s", exc)
 
+    def _is_cookie_refresh_needed(self) -> bool:
+        return getattr(self.presence_client, "cookie_refresh_needed", False) is True
+
+    def _clear_cookie_refresh_flag(self) -> None:
+        clear_fn = getattr(self.presence_client, "clear_cookie_refresh_flag", None)
+        if callable(clear_fn):
+            clear_fn()
+        elif isinstance(getattr(self.presence_client, "cookie_refresh_needed", None), bool):
+            setattr(self.presence_client, "cookie_refresh_needed", False)
+
+    async def _refresh_cookies_from_root(self, packages: list[str]) -> bool:
+        """Re-extract cookies from root WebView DBs after an auth failure."""
+        if (
+            not self.config.watchdog.extract_cookies_from_root
+            or self.cookie_extractor is None
+        ):
+            return False
+
+        now_mono = time.monotonic()
+        if (
+            self._last_cookie_refresh_ts > 0
+            and (now_mono - self._last_cookie_refresh_ts) < self._COOKIE_REFRESH_COOLDOWN_SEC
+        ):
+            return False
+        self._last_cookie_refresh_ts = now_mono
+
+        updated = False
+        for pkg in packages:
+            try:
+                fresh = await self.cookie_extractor.extract_cookie(pkg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Failed to re-extract cookie for %s: %s", pkg, exc)
+                continue
+
+            if fresh and fresh != self._cookies.get(pkg):
+                self._cookies[pkg] = fresh
+                updated = True
+                logger.info("Refreshed .ROBLOSECURITY cookie from root for %s", pkg)
+
+        return updated
+
     async def _resolve_identity(self, package: str) -> None:
         """Resolve user_id/username from configured or root-extracted cookie if needed."""
         state = self._states[package]
@@ -181,6 +235,23 @@ class WatchdogManager:
             return
 
         auth = await self.presence_client.get_authenticated_user(cookie)
+        if auth is None and self._is_cookie_refresh_needed():
+            self._clear_cookie_refresh_flag()
+            if (
+                self.config.watchdog.extract_cookies_from_root
+                and self.cookie_extractor is not None
+            ):
+                fresh_cookie = await self.cookie_extractor.extract_cookie(package)
+                if fresh_cookie and fresh_cookie != cookie:
+                    self._cookies[package] = fresh_cookie
+                    logger.info(
+                        "Re-extracted .ROBLOSECURITY cookie for %s after auth failure; retrying lookup",
+                        package,
+                    )
+                    auth = await self.presence_client.get_authenticated_user(fresh_cookie)
+                else:
+                    self._cookies.pop(package, None)
+
         if auth is not None:
             state.user_id, state.username = auth
             logger.info(
@@ -200,151 +271,201 @@ class WatchdogManager:
         if not active_packages:
             return
 
-        # 1. Check local process status & resolve user identities
+        # 1. Check local process status & resolve user identities (isolated per instance)
         process_status: dict[str, bool] = {}
+        errored_packages: set[str] = set()
         for pkg in active_packages:
-            process_status[pkg] = await self.android.is_process_running(pkg)
-            if wd.use_presence_api:
-                await self._resolve_identity(pkg)
+            try:
+                process_status[pkg] = await self.android.is_process_running(pkg)
+                if wd.use_presence_api:
+                    await self._resolve_identity(pkg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error checking instance %s: %s", pkg, exc
+                )
+                self._states[pkg].last_error = f"Check error: {exc}"
+                errored_packages.add(pkg)
+
+        checkable_packages = [
+            pkg for pkg in active_packages if pkg not in errored_packages
+        ]
 
         # 2. Batch Roblox Presence API lookup for instances with known user_id
         presences: dict[int, PresenceResult] = {}
-        if wd.use_presence_api:
+        if wd.use_presence_api and checkable_packages:
             user_ids = [
                 self._states[pkg].user_id
-                for pkg in active_packages
+                for pkg in checkable_packages
                 if self._states[pkg].user_id is not None
             ]
             if user_ids:
+                valid_uids = [uid for uid in user_ids if uid is not None]
                 shared_cookie = next(iter(self._cookies.values()), None)
-                presences = await self.presence_client.get_presences(
-                    [uid for uid in user_ids if uid is not None],
-                    cookie=shared_cookie,
-                )
+                try:
+                    presences = await self.presence_client.get_presences(
+                        valid_uids,
+                        cookie=shared_cookie,
+                    )
+                    auth_failed = self._is_cookie_refresh_needed() or any(
+                        getattr(p, "auth_failed", False) is True
+                        for p in presences.values()
+                    )
+                    if auth_failed:
+                        self._clear_cookie_refresh_flag()
+                        if await self._refresh_cookies_from_root(checkable_packages):
+                            refreshed_cookie = next(iter(self._cookies.values()), None)
+                            presences = await self.presence_client.get_presences(
+                                valid_uids,
+                                cookie=refreshed_cookie,
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Unexpected error querying Roblox Presence API: %s", exc)
+                    presences = {}
 
-        # 3. Evaluate health and trigger reconnects if needed
+        # 3. Evaluate health and trigger reconnects if needed (isolated per instance)
         reconnect_targets: list[tuple[str, str]] = []
         now = time.time()
 
-        for pkg in active_packages:
+        for pkg in checkable_packages:
             state = self._states[pkg]
             inst = self._configs[pkg]
-            prev_status = state.status
+            try:
+                prev_status = state.status
 
-            alive = process_status[pkg]
-            state.process_alive = alive
-            state.last_check_ts = now
+                alive = process_status[pkg]
+                state.process_alive = alive
+                state.last_check_ts = now
 
-            # Check optional max uptime restart
-            if (
-                wd.max_uptime_sec > 0
-                and state.last_launch_ts > 0
-                and (now - state.last_launch_ts) >= wd.max_uptime_sec
-            ):
-                reconnect_targets.append((pkg, "max_uptime"))
-                continue
+                # Check optional max uptime restart
+                if (
+                    wd.max_uptime_sec > 0
+                    and state.last_launch_ts > 0
+                    and (now - state.last_launch_ts) >= wd.max_uptime_sec
+                ):
+                    reconnect_targets.append((pkg, "max_uptime"))
+                    continue
 
-            in_grace = (
-                state.last_launch_ts > 0
-                and (now - state.last_launch_ts) < wd.launch_grace_period_sec
-            )
+                in_grace = (
+                    state.last_launch_ts > 0
+                    and (now - state.last_launch_ts) < wd.launch_grace_period_sec
+                )
 
-            healthy = True
-            skip_failure_count = False
-            failure_reason = ""
+                healthy = True
+                skip_failure_count = False
+                failure_reason = ""
 
-            if not alive:
-                healthy = False
-                failure_reason = "Process not running"
-            elif wd.use_presence_api and state.user_id is not None:
-                pres = presences.get(state.user_id)
-                if pres is not None:
-                    state.presence_type = pres.presence_type
-                    state.last_location = pres.last_location
-                    state.place_id = pres.place_id
+                if not alive:
+                    healthy = False
+                    failure_reason = "Process not running"
+                elif wd.use_presence_api and state.user_id is not None:
+                    pres = presences.get(state.user_id)
+                    if pres is not None:
+                        state.presence_type = pres.presence_type
+                        state.last_location = pres.last_location
+                        state.place_id = pres.place_id
 
-                    if pres.error:
-                        # Do not falsely restart on Presence API blip/429
-                        logger.debug(
-                            "Presence API error for %s: %s (skipping failure count)",
-                            state.label,
-                            pres.error,
-                        )
-                        skip_failure_count = True
-                    elif pres.presence_type == PresenceType.IN_GAME:
-                        if (
-                            inst.expected_place_id is not None
-                            and pres.place_id is not None
-                            and pres.place_id != inst.expected_place_id
-                        ):
+                        if pres.error:
+                            # Do not falsely restart on Presence API blip/429
+                            logger.debug(
+                                "Presence API error for %s: %s (skipping failure count)",
+                                state.label,
+                                pres.error,
+                            )
+                            skip_failure_count = True
+                        elif pres.presence_type == PresenceType.IN_GAME:
+                            if (
+                                inst.expected_place_id is not None
+                                and pres.place_id is not None
+                                and pres.place_id != inst.expected_place_id
+                            ):
+                                if in_grace:
+                                    skip_failure_count = True
+                                else:
+                                    healthy = False
+                                    failure_reason = (
+                                        f"Wrong place_id {pres.place_id} "
+                                        f"(expected {inst.expected_place_id})"
+                                    )
+                            else:
+                                healthy = True
+                        else:
                             if in_grace:
                                 skip_failure_count = True
                             else:
                                 healthy = False
                                 failure_reason = (
-                                    f"Wrong place_id {pres.place_id} "
-                                    f"(expected {inst.expected_place_id})"
+                                    f"Presence is {pres.presence_type.name} (not IN_GAME)"
                                 )
-                        else:
-                            healthy = True
                     else:
-                        if in_grace:
-                            skip_failure_count = True
-                        else:
-                            healthy = False
-                            failure_reason = (
-                                f"Presence is {pres.presence_type.name} (not IN_GAME)"
-                            )
+                        skip_failure_count = True
+
+                if skip_failure_count:
+                    if in_grace and state.status != InstanceStatus.HEALTHY:
+                        state.status = InstanceStatus.STARTING
+                    continue
+
+                if healthy:
+                    state.consecutive_failures = 0
+                    self._backoff_attempts[pkg] = 0
+                    state.cooldown_until_ts = 0.0
+                    state.last_error = ""
+                    state.last_healthy_ts = now
+                    state.status = InstanceStatus.HEALTHY
+
+                    if prev_status in (
+                        InstanceStatus.DOWN,
+                        InstanceStatus.DEGRADED,
+                        InstanceStatus.COOLDOWN,
+                        InstanceStatus.RECONNECTING,
+                    ):
+                        await self._emit_alert(
+                            "success",
+                            f"{state.label} Recovered",
+                            f"Instance `{state.label}` ({pkg}) is back online and healthy.",
+                        )
                 else:
-                    skip_failure_count = True
+                    state.consecutive_failures += 1
+                    state.last_error = failure_reason
 
-            if skip_failure_count:
-                if in_grace and state.status != InstanceStatus.HEALTHY:
-                    state.status = InstanceStatus.STARTING
-                continue
-
-            if healthy:
-                state.consecutive_failures = 0
-                self._backoff_attempts[pkg] = 0
-                state.cooldown_until_ts = 0.0
-                state.last_error = ""
-                state.status = InstanceStatus.HEALTHY
-
-                if prev_status in (
-                    InstanceStatus.DOWN,
-                    InstanceStatus.DEGRADED,
-                    InstanceStatus.COOLDOWN,
-                    InstanceStatus.RECONNECTING,
-                ):
-                    await self._emit_alert(
-                        "success",
-                        f"{state.label} Recovered",
-                        f"Instance `{state.label}` ({pkg}) is back online and healthy.",
-                    )
-            else:
-                state.consecutive_failures += 1
-                state.last_error = failure_reason
-
-                if state.consecutive_failures < wd.fail_threshold:
-                    state.status = InstanceStatus.DEGRADED
-                    logger.info(
-                        "%s degraded (%d/%d): %s",
-                        state.label,
-                        state.consecutive_failures,
-                        wd.fail_threshold,
-                        failure_reason,
-                    )
-                else:
-                    if now < state.cooldown_until_ts:
-                        state.status = InstanceStatus.COOLDOWN
+                    if state.consecutive_failures < wd.fail_threshold:
+                        state.status = InstanceStatus.DEGRADED
+                        logger.info(
+                            "%s degraded (%d/%d): %s",
+                            state.label,
+                            state.consecutive_failures,
+                            wd.fail_threshold,
+                            failure_reason,
+                        )
                     else:
-                        state.status = InstanceStatus.DOWN
-                        reconnect_targets.append((pkg, failure_reason))
+                        if now < state.cooldown_until_ts:
+                            state.status = InstanceStatus.COOLDOWN
+                        else:
+                            state.status = InstanceStatus.DOWN
+                            reconnect_targets.append((pkg, failure_reason))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error evaluating health for %s: %s", pkg, exc
+                )
+                state.last_error = f"Evaluation error: {exc}"
 
         await self._notify_state_change()
 
         for pkg, reason in reconnect_targets:
-            await self.reconnect_instance(pkg, reason=reason)
+            try:
+                await self.reconnect_instance(pkg, reason=reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error reconnecting %s: %s", pkg, exc
+                )
+                self._states[pkg].last_error = f"Reconnect error: {exc}"
 
     async def reconnect_instance(
         self, package: str, reason: str = "manual"
@@ -379,14 +500,24 @@ class WatchdogManager:
                     f"Restarting `{state.label}` ({package}). Reason: {reason}",
                 )
 
-                await self.android.force_stop(package)
-                await asyncio.sleep(1.0)
+                try:
+                    await self.android.force_stop(package)
+                    await asyncio.sleep(1.0)
 
-                ok, detail = await self.android.launch_roblox(
-                    package=package,
-                    url=url,
-                    post_launch_wait=self.config.watchdog.post_launch_wait_sec,
-                )
+                    ok, detail = await self.android.launch_roblox(
+                        package=package,
+                        url=url,
+                        post_launch_wait=self.config.watchdog.post_launch_wait_sec,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Unexpected error during force_stop/launch for %s: %s",
+                        package,
+                        exc,
+                    )
+                    ok, detail = False, f"Unexpected error: {exc}"
 
                 now = time.time()
                 if ok:
