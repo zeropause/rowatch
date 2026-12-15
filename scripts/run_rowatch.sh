@@ -144,7 +144,7 @@ if [ ! -x "$BIN_PATH" ]; then
         export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
         export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
         log "Falling back to local go build (GOROOT=${GOROOT:-auto})..."
-        GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
+        GOOS=linux CGO_ENABLED=0 go build -buildmode=pie -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed (see $SUPERVISOR_LOG)."
             exit 1
         }

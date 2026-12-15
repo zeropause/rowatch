@@ -97,7 +97,7 @@ if [ "$DOWNLOADED" -eq 0 ]; then
     export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
     export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
     info "Building native RoWatch binary locally ($BIN_PATH)..."
-    GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+    GOOS=linux CGO_ENABLED=0 go build -buildmode=pie -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
     chmod +x "$BIN_PATH"
     ok "Built native binary: $BIN_PATH"
 fi
