@@ -63,7 +63,7 @@ fi
 
 mkdir -p "$BIN_DIR"
 info "Building native RoWatch binary ($BIN_PATH)..."
-CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
 chmod +x "$BIN_PATH"
 ok "Built native binary: $BIN_PATH"
 
