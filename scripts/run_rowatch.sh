@@ -121,9 +121,13 @@ if [ ! -x "$BIN_PATH" ]; then
         fi
         export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
         export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
-        log "Binary not found at $BIN_PATH; building native Android binary (GOROOT=${GOROOT:-auto})..."
+        GO_BIN="go"
+        if [ -n "${GOROOT:-}" ] && [ -x "$GOROOT/bin/go" ]; then
+            GO_BIN="$GOROOT/bin/go"
+        fi
+        log "Binary not found at $BIN_PATH; building native Android binary ($GO_BIN, GOROOT=${GOROOT:-auto})..."
         mkdir -p "$ROWATCH_DIR/bin"
-        go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
+        "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed (run 'bash scripts/install_termux.sh' to install golang + clang)."
             exit 1
         }

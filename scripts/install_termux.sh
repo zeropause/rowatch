@@ -59,9 +59,14 @@ export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
 export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
 
 # 3. Build genuine native Android binary (uses Termux default GOOS=android + clang cgo)
+GO_BIN="go"
+if [ -n "${GOROOT:-}" ] && [ -x "$GOROOT/bin/go" ]; then
+    GO_BIN="$GOROOT/bin/go"
+fi
+
 mkdir -p "$BIN_DIR"
-info "Building genuine native Android binary ($BIN_PATH)..."
-go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+info "Building genuine native Android binary ($BIN_PATH) using $GO_BIN..."
+"$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
 chmod +x "$BIN_PATH"
 ok "Built native binary: $BIN_PATH"
 
