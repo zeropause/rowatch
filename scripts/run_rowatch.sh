@@ -108,7 +108,29 @@ if command -v termux-wake-lock >/dev/null 2>&1; then
     run_bounded termux-wake-lock && log "Acquired termux-wake-lock." || log "WARN: Failed to acquire termux-wake-lock."
 fi
 
-# Build automatically if binary is missing and Go is installed
+# Download prebuilt binary (or build locally) if binary is missing
+if [ ! -x "$BIN_PATH" ]; then
+    mkdir -p "$ROWATCH_DIR/bin"
+    RAW_ARCH="$(uname -m)"
+    GO_ARCH=""
+    case "$RAW_ARCH" in
+        aarch64|arm64) GO_ARCH="arm64" ;;
+        x86_64|amd64)  GO_ARCH="amd64" ;;
+    esac
+
+    if [ -n "$GO_ARCH" ] && command -v curl >/dev/null 2>&1; then
+        RELEASE_URL="https://github.com/zeropause/rowatch/releases/latest/download/rowatch-android-${GO_ARCH}"
+        log "Binary not found at $BIN_PATH; downloading prebuilt ($GO_ARCH)..."
+        if curl -fsSL --retry 2 --connect-timeout 15 "$RELEASE_URL" -o "${BIN_PATH}.tmp" && [ -s "${BIN_PATH}.tmp" ]; then
+            mv -f "${BIN_PATH}.tmp" "$BIN_PATH"
+            chmod +x "$BIN_PATH"
+            log "Downloaded prebuilt binary to $BIN_PATH."
+        else
+            rm -f "${BIN_PATH}.tmp"
+        fi
+    fi
+fi
+
 if [ ! -x "$BIN_PATH" ]; then
     if command -v go >/dev/null 2>&1; then
         if [ -z "${GOROOT:-}" ] || [ ! -d "${GOROOT:-}" ]; then
@@ -121,8 +143,7 @@ if [ ! -x "$BIN_PATH" ]; then
         fi
         export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
         export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
-        log "Binary not found at $BIN_PATH; building with go (GOROOT=${GOROOT:-auto})..."
-        mkdir -p "$ROWATCH_DIR/bin"
+        log "Falling back to local go build (GOROOT=${GOROOT:-auto})..."
         GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed (see $SUPERVISOR_LOG)."
             exit 1

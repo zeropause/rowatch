@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Interactive / Automated Termux Installer for RoWatch (Native Go)
+# Downloads prebuilt static binary from GitHub Releases (no Go compiler needed!).
 # Usage:
 #   bash scripts/install_termux.sh          # interactive
 #   bash scripts/install_termux.sh -y       # non-interactive
@@ -19,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROWATCH_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="$ROWATCH_DIR/bin"
 BIN_PATH="$BIN_DIR/rowatch"
+REPO_SLUG="zeropause/rowatch"
 MAGISK_SERVICE_DIR="/data/adb/service.d"
 MAGISK_SERVICE_TARGET="$MAGISK_SERVICE_DIR/99_rowatch.sh"
 
@@ -27,47 +29,80 @@ ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$1"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$1"; }
 error() { printf '\033[1;31m[ERROR]\033[0m %s\n' "$1"; }
 
-info "RoWatch (Go) Installer — Project directory: $ROWATCH_DIR"
+info "RoWatch (Native Go) Installer — Project directory: $ROWATCH_DIR"
 cd "$ROWATCH_DIR"
 
-# 1. Install Termux system packages
+# 1. Install minimal Termux runtime packages (no Python, no Go needed)
 if command -v pkg >/dev/null 2>&1; then
-    info "Updating Termux packages and installing golang, sqlite, curl..."
+    info "Installing minimal Termux packages (sqlite, curl)..."
     pkg update -y
-    pkg install -y golang sqlite curl
+    pkg install -y sqlite curl
     ok "Termux packages installed."
 else
     warn "'pkg' command not found (not running in Termux?). Skipping system package installation."
 fi
 
-# 2. Build native RoWatch binary
-if ! command -v go >/dev/null 2>&1; then
-    error "Go compiler ('go') not found in PATH."
-    exit 1
-fi
-
-if [ -z "${GOROOT:-}" ] || [ ! -d "${GOROOT:-}" ]; then
-    for cand in "${PREFIX:-}/lib/go" "/data/data/com.termux/files/usr/lib/go" "/usr/lib/go" "/usr/local/go"; do
-        if [ -n "$cand" ] && [ -d "$cand/src" ]; then
-            export GOROOT="$cand"
-            break
-        fi
-    done
-fi
-if [ -z "${GOPATH:-}" ]; then
-    export GOPATH="${HOME:-/tmp}/go"
-fi
-if [ -z "${GOCACHE:-}" ]; then
-    export GOCACHE="${HOME:-/tmp}/.cache/go-build"
-fi
+# 2. Detect CPU architecture
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+    aarch64|arm64)
+        GO_ARCH="arm64"
+        ;;
+    x86_64|amd64)
+        GO_ARCH="amd64"
+        ;;
+    *)
+        GO_ARCH=""
+        ;;
+esac
 
 mkdir -p "$BIN_DIR"
-info "Building native RoWatch binary ($BIN_PATH)..."
-GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
-chmod +x "$BIN_PATH"
-ok "Built native binary: $BIN_PATH"
 
-# 3. Initialize config.json and .env from templates if missing
+# 3. Download prebuilt static binary from GitHub Releases (fast, zero compile)
+DOWNLOADED=0
+if [ -n "$GO_ARCH" ] && command -v curl >/dev/null 2>&1; then
+    RELEASE_URL="https://github.com/${REPO_SLUG}/releases/latest/download/rowatch-android-${GO_ARCH}"
+    info "Downloading prebuilt native binary ($GO_ARCH) from GitHub Releases..."
+    TMP_BIN="${BIN_PATH}.tmp"
+    if curl -fsSL --retry 3 --connect-timeout 15 "$RELEASE_URL" -o "$TMP_BIN" && [ -s "$TMP_BIN" ]; then
+        mv -f "$TMP_BIN" "$BIN_PATH"
+        chmod +x "$BIN_PATH"
+        DOWNLOADED=1
+        ok "Downloaded native binary: $BIN_PATH"
+    else
+        rm -f "$TMP_BIN"
+        warn "Could not download prebuilt binary from $RELEASE_URL; falling back to local Go build."
+    fi
+fi
+
+# 4. Fallback: local Go build if prebuilt download failed or unsupported arch
+if [ "$DOWNLOADED" -eq 0 ]; then
+    if ! command -v go >/dev/null 2>&1; then
+        if command -v pkg >/dev/null 2>&1; then
+            info "Installing golang via pkg for fallback build..."
+            pkg install -y golang
+        else
+            error "Neither prebuilt download nor 'go' compiler is available."
+            exit 1
+        fi
+    fi
+    if [ -z "${GOROOT:-}" ] || [ ! -d "${GOROOT:-}" ]; then
+        for cand in "${PREFIX:-}/lib/go" "/data/data/com.termux/files/usr/lib/go" "/usr/lib/go" "/usr/local/go"; do
+            if [ -n "$cand" ] && [ -d "$cand/src" ]; then
+                export GOROOT="$cand"
+                break
+            fi
+        done
+    fi
+    export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
+    export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
+    info "Building native RoWatch binary locally ($BIN_PATH)..."
+    GOOS=linux CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+    chmod +x "$BIN_PATH"
+    ok "Built native binary: $BIN_PATH"
+fi
+
+# 5. Initialize config.json and .env from templates if missing
 HAD_CONFIG=0
 if [ -f "$ROWATCH_DIR/config.json" ]; then
     HAD_CONFIG=1
@@ -93,11 +128,11 @@ else
     info ".env already exists; keeping existing file."
 fi
 
-# 4. Ensure scripts are executable
+# 6. Ensure scripts are executable
 chmod +x "$ROWATCH_DIR/scripts/run_rowatch.sh" "$ROWATCH_DIR/scripts/service.sh" "$ROWATCH_DIR/scripts/install_termux.sh"
 ok "Marked scripts as executable."
 
-# 5. Optional interactive onboarding wizard (default Yes only on fresh install)
+# 7. Optional interactive onboarding wizard (default Yes only on fresh install)
 if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     printf '\n'
     if [ "$HAD_CONFIG" -eq 1 ]; then
@@ -117,7 +152,7 @@ if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     esac
 fi
 
-# 6. Optional Magisk auto-boot service installation
+# 8. Optional Magisk auto-boot service installation
 INSTALL_MAGISK="n"
 if [ "$AUTO_YES" -eq 1 ]; then
     INSTALL_MAGISK="y"
