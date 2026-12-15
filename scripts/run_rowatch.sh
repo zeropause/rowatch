@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Termux Supervisor Wrapper for RoWatch
+# Termux Supervisor Wrapper for RoWatch (Native Go)
 # Features:
-#   - termux-wake-lock management
-#   - Single-instance PID lockfile
+#   - termux-wake-lock management (bounded timeout)
+#   - Single-instance PID lockfile + stale child PID cleanup
 #   - Automatic log rotation
 #   - Auto-restart loop with exponential backoff (5s .. 60s)
 
@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROWATCH_DIR="${ROWATCH_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 PID_FILE="$ROWATCH_DIR/supervisor.pid"
 APP_PID_FILE="$ROWATCH_DIR/rowatch.pid"
+BIN_PATH="$ROWATCH_DIR/bin/rowatch"
 LOG_DIR="$ROWATCH_DIR/logs"
 SUPERVISOR_LOG="$LOG_DIR/supervisor.log"
 MAX_LOG_BYTES=5242880 # 5 MB
@@ -26,9 +27,9 @@ cd "$ROWATCH_DIR" || exit 1
 rotate_log() {
     if [ -f "$SUPERVISOR_LOG" ]; then
         local size
-        size=$(wc -c < "$SUPERVISOR_LOG" 2>/dev/null | tr -d '[:space:]')
-        size="${size:-0}"
-        if [ "$size" -ge "$MAX_LOG_BYTES" ] 2>/dev/null; then
+        size=$(wc -c < "$SUPERVISOR_LOG" 2>/dev/null | tr -dc '0-9')
+        size=${size:-0}
+        if [ "$size" -ge "$MAX_LOG_BYTES" ]; then
             [ -f "${SUPERVISOR_LOG}.2" ] && mv -f "${SUPERVISOR_LOG}.2" "${SUPERVISOR_LOG}.3"
             [ -f "${SUPERVISOR_LOG}.1" ] && mv -f "${SUPERVISOR_LOG}.1" "${SUPERVISOR_LOG}.2"
             mv -f "$SUPERVISOR_LOG" "${SUPERVISOR_LOG}.1"
@@ -41,89 +42,61 @@ log() {
     printf '[%s] [supervisor] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$SUPERVISOR_LOG"
 }
 
-is_pid_alive() {
-    local pid="$1"
-    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+run_bounded() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 5 "$@" >/dev/null 2>&1
+    else
+        "$@" >/dev/null 2>&1
+    fi
 }
 
-clean_stale_app_pid() {
+cleanup_stale_app_pid() {
     if [ -f "$APP_PID_FILE" ]; then
-        local old_app_pid
-        old_app_pid="$(tr -d '[:space:]' < "$APP_PID_FILE" 2>/dev/null || true)"
-        if [ -z "$old_app_pid" ] || ! is_pid_alive "$old_app_pid"; then
-            log "Removing stale app PID file ($APP_PID_FILE, PID=${old_app_pid:-empty})."
+        local app_pid
+        app_pid="$(tr -dc '0-9' < "$APP_PID_FILE" 2>/dev/null || true)"
+        if [ -z "$app_pid" ] || ! kill -0 "$app_pid" 2>/dev/null; then
+            log "Removing stale rowatch.pid (PID=${app_pid:-empty})."
             rm -f "$APP_PID_FILE"
         fi
     fi
 }
 
-acquire_wake_lock() {
-    if ! command -v termux-wake-lock >/dev/null 2>&1; then
-        return 0
-    fi
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 5 termux-wake-lock </dev/null >/dev/null 2>&1 \
-            && log "Acquired termux-wake-lock." \
-            || log "WARN: Failed or timed out acquiring termux-wake-lock."
-    else
-        termux-wake-lock </dev/null >/dev/null 2>&1 \
-            && log "Acquired termux-wake-lock." \
-            || log "WARN: Failed to acquire termux-wake-lock."
-    fi
-}
-
-release_wake_lock() {
-    if ! command -v termux-wake-unlock >/dev/null 2>&1; then
-        return 0
-    fi
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 5 termux-wake-unlock </dev/null >/dev/null 2>&1 || true
-    else
-        termux-wake-unlock </dev/null >/dev/null 2>&1 || true
-    fi
-}
-
 # Single-instance check
 if [ -f "$PID_FILE" ]; then
-    OLD_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$OLD_PID" ] && is_pid_alive "$OLD_PID"; then
+    OLD_PID="$(tr -dc '0-9' < "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
         log "RoWatch supervisor is already running (PID=$OLD_PID). Exiting."
         exit 0
     else
-        log "Removing stale PID file (PID=${OLD_PID:-empty})."
+        log "Removing stale supervisor PID file (PID=${OLD_PID:-empty})."
         rm -f "$PID_FILE"
     fi
 fi
 
-# Clean any stale rowatch.pid left behind by a previous unclean shutdown
-clean_stale_app_pid
-
 echo $$ > "$PID_FILE"
+cleanup_stale_app_pid
 
 CHILD_PID=""
-SLEEP_PID=""
 STOP_REQUESTED=0
 
 cleanup() {
     STOP_REQUESTED=1
     log "Shutdown signal received. Cleaning up..."
-    if [ -n "$SLEEP_PID" ] && is_pid_alive "$SLEEP_PID"; then
-        kill -TERM "$SLEEP_PID" 2>/dev/null || true
-    fi
-    if [ -n "$CHILD_PID" ] && is_pid_alive "$CHILD_PID"; then
+    if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
         kill -TERM "$CHILD_PID" 2>/dev/null || true
         local waited=0
-        while is_pid_alive "$CHILD_PID" && [ "$waited" -lt 5 ]; do
+        while kill -0 "$CHILD_PID" 2>/dev/null && [ "$waited" -lt 10 ]; do
             sleep 1
             waited=$((waited + 1))
         done
-        if is_pid_alive "$CHILD_PID"; then
+        if kill -0 "$CHILD_PID" 2>/dev/null; then
             kill -KILL "$CHILD_PID" 2>/dev/null || true
         fi
         wait "$CHILD_PID" 2>/dev/null || true
     fi
-    release_wake_lock
-    clean_stale_app_pid
+    if command -v termux-wake-unlock >/dev/null 2>&1; then
+        run_bounded termux-wake-unlock || true
+    fi
     rm -f "$PID_FILE"
     log "RoWatch supervisor stopped."
 }
@@ -131,35 +104,39 @@ cleanup() {
 trap cleanup EXIT
 trap 'STOP_REQUESTED=1; exit 0' INT TERM
 
-# Acquire Termux wake-lock if available (bounded timeout so boot never hangs)
-acquire_wake_lock
-
-# Resolve Python interpreter (prefer .venv)
-if [ -x "$ROWATCH_DIR/.venv/bin/python" ]; then
-    PYTHON_BIN="$ROWATCH_DIR/.venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v python3)"
-elif command -v python >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v python)"
-else
-    log "ERROR: Python interpreter not found. Run scripts/install_termux.sh first."
-    exit 1
+if command -v termux-wake-lock >/dev/null 2>&1; then
+    run_bounded termux-wake-lock && log "Acquired termux-wake-lock." || log "WARN: Failed to acquire termux-wake-lock."
 fi
 
-log "Starting RoWatch supervisor in $ROWATCH_DIR using $PYTHON_BIN (PID=$$)."
+# Build automatically if binary is missing and Go is installed
+if [ ! -x "$BIN_PATH" ]; then
+    if command -v go >/dev/null 2>&1; then
+        log "Binary not found at $BIN_PATH; building with go..."
+        mkdir -p "$ROWATCH_DIR/bin"
+        CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
+            log "ERROR: go build failed."
+            exit 1
+        }
+        chmod +x "$BIN_PATH"
+    else
+        log "ERROR: Binary not found at $BIN_PATH. Run scripts/install_termux.sh first."
+        exit 1
+    fi
+fi
+
+log "Starting RoWatch (Go) supervisor in $ROWATCH_DIR using $BIN_PATH (PID=$$)."
 
 BACKOFF=$MIN_BACKOFF
 
 while [ "$STOP_REQUESTED" -eq 0 ]; do
     rotate_log
-    clean_stale_app_pid
+    cleanup_stale_app_pid
     START_TS=$(date +%s)
-    log "Launching: $PYTHON_BIN -u -m rowatch.main"
+    log "Launching: $BIN_PATH"
 
-    "$PYTHON_BIN" -u -m rowatch.main >> "$SUPERVISOR_LOG" 2>&1 &
+    "$BIN_PATH" >> "$SUPERVISOR_LOG" 2>&1 &
     CHILD_PID=$!
 
-    # Protect child Python process from Android LMK if running with root privileges
     if [ -w "/proc/$CHILD_PID/oom_score_adj" ]; then
         echo -500 > "/proc/$CHILD_PID/oom_score_adj" 2>/dev/null || true
     fi
@@ -180,14 +157,11 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     fi
 
     log "RoWatch exited with code $EXIT_CODE after ${UPTIME}s. Restarting in ${BACKOFF}s..."
-    sleep "$BACKOFF" &
-    SLEEP_PID=$!
-    wait "$SLEEP_PID" 2>/dev/null || true
-    SLEEP_PID=""
-
-    if [ "$STOP_REQUESTED" -ne 0 ]; then
-        break
-    fi
+    local_slept=0
+    while [ "$STOP_REQUESTED" -eq 0 ] && [ "$local_slept" -lt "$BACKOFF" ]; do
+        sleep 1
+        local_slept=$((local_slept + 1))
+    done
 
     BACKOFF=$((BACKOFF * 2))
     if [ "$BACKOFF" -gt "$MAX_BACKOFF" ]; then

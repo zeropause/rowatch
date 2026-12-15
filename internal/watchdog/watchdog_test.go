@@ -1,0 +1,88 @@
+package watchdog_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/zeropause/rowatch/internal/android"
+	"github.com/zeropause/rowatch/internal/config"
+	"github.com/zeropause/rowatch/internal/presence"
+	"github.com/zeropause/rowatch/internal/watchdog"
+)
+
+type wdRunner struct {
+	alive    atomic.Bool
+	launched atomic.Int32
+}
+
+func (r *wdRunner) RunRoot(_ context.Context, cmd string) (int, string, string) {
+	if len(cmd) >= 5 && cmd[:5] == "pidof" {
+		if r.alive.Load() {
+			return 0, "999\n", ""
+		}
+		return 1, "", ""
+	}
+	if len(cmd) >= 8 && cmd[:8] == "am start" {
+		r.launched.Add(1)
+		return 0, "Starting", ""
+	}
+	return 0, "", ""
+}
+
+func (r *wdRunner) RunRootBytes(ctx context.Context, cmd string) (int, []byte, string) {
+	rc, out, err := r.RunRoot(ctx, cmd)
+	return rc, []byte(out), err
+}
+
+func TestWatchdogCheckOnceHealthyAndReconnect(t *testing.T) {
+	var presType atomic.Int32
+	presType.Store(2) // InGame
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userPresences": []map[string]any{
+				{"userId": 1001, "userPresenceType": presType.Load(), "lastLocation": "Game"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	runner := &wdRunner{}
+	runner.alive.Store(true)
+	ctrl := &android.Controller{Runner: runner}
+	pres := presence.NewClient()
+	pres.SetEndpointsForTest(srv.URL+"/auth", srv.URL)
+
+	uid := int64(1001)
+	cfg := config.DefaultAppConfig()
+	cfg.PrivateURL = "roblox://placeId=1"
+	cfg.Watchdog.FailThreshold = 2
+	cfg.Watchdog.PostLaunchWaitSec = 0
+	cfg.Watchdog.LaunchGracePeriodSec = 0
+	cfg.Watchdog.ExtractCookiesFromRoot = false
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1", UserID: &uid}}
+
+	mgr := watchdog.NewManager(cfg, ctrl, pres, nil, nil, nil)
+
+	// Healthy checks should not trigger launch
+	mgr.CheckOnce()
+	mgr.CheckOnce()
+	if runner.launched.Load() != 0 {
+		t.Fatalf("expected 0 launches when healthy, got %d", runner.launched.Load())
+	}
+
+	// Presence drops to ONLINE (lobby) -> after 2 failures, triggers reconnect
+	presType.Store(1)
+	mgr.CheckOnce()
+	if runner.launched.Load() != 0 {
+		t.Fatalf("expected 0 launches before threshold, got %d", runner.launched.Load())
+	}
+	mgr.CheckOnce()
+	if runner.launched.Load() != 1 {
+		t.Fatalf("expected 1 launch at threshold, got %d", runner.launched.Load())
+	}
+}
