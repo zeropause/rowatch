@@ -352,7 +352,9 @@ func (m *Manager) CheckOnce() {
 
 		st.ConsecutiveFailures++
 		st.LastError = failReason
-		if st.ConsecutiveFailures < m.cfg.Watchdog.FailThreshold {
+		// If the Android process itself is completely dead, reconnect immediately instead of waiting
+		// multiple check_interval_sec cycles (fail_threshold still guards Presence API hiccups).
+		if st.ProcessAlive && st.ConsecutiveFailures < m.cfg.Watchdog.FailThreshold {
 			st.Status = StatusDegraded
 			m.mu.Unlock()
 			m.emitStateChange()
