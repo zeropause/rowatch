@@ -59,6 +59,7 @@ func execRoot(ctx context.Context, cmd string) (int, []byte, string) {
 		shell = "sh"
 	}
 	c := exec.CommandContext(ctx, shell, args...)
+	configureCommandIsolation(c)
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr

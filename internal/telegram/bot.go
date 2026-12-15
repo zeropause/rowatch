@@ -778,6 +778,7 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 
 	if hasShot {
 		if newID, ok := b.sender.SendPhotoPanel(shot, caption, 0, kb); ok && newID > 0 {
+			slog.Info("Created live Telegram photo panel", "msg_id", newID, "chat_id", b.sender.ChatID())
 			_ = b.store.SavePanelMessage(b.cfg.DeviceName, state.PanelLocation{
 				ChannelID: b.sender.ChatID(),
 				MessageID: newID,
@@ -788,6 +789,7 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 	}
 
 	if newID, ok := b.sender.SendMessage(caption, 0, kb); ok && newID > 0 {
+		slog.Info("Created fallback Telegram text panel", "msg_id", newID, "chat_id", b.sender.ChatID())
 		_ = b.store.SavePanelMessage(b.cfg.DeviceName, state.PanelLocation{
 			ChannelID: b.sender.ChatID(),
 			MessageID: newID,
@@ -1062,14 +1064,17 @@ func (b *Bot) Start() {
 	} else {
 		slog.Warn("Telegram getMe failed; will keep retrying in background")
 	}
-	if b.sender.Enabled() {
-		b.EnsurePanelMessage(false, true)
-		b.lastRefresh = time.Now()
-	}
 	b.stopCh = make(chan struct{})
 	b.wg.Add(2)
 	go b.pollLoop()
 	go b.panelRefreshLoop()
+
+	if b.sender.Enabled() {
+		go func() {
+			b.EnsurePanelMessage(false, true)
+			b.lastRefresh = time.Now()
+		}()
+	}
 }
 
 func (b *Bot) Stop() {
