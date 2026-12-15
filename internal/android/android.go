@@ -263,7 +263,7 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	stagePath := "/data/local/tmp/rowatch_cap_" + uid + ".png"
 	qStage := ShellQuote(stagePath)
 	qLocal := ShellQuote(localOut)
-	rc1, _, err1 := runRootT(r, 20*time.Second, fmt.Sprintf("/system/bin/screencap -p %s && cp %s %s && chmod 644 %s; rc=$?; rm -f %s; exit $rc", qStage, qStage, qLocal, qLocal, qStage))
+	rc1, _, err1 := runRootT(r, 10*time.Second, fmt.Sprintf("/system/bin/screencap -p %s && cp %s %s && chmod 644 %s; rc=$?; rm -f %s; exit $rc", qStage, qStage, qLocal, qLocal, qStage))
 	if rc1 == 0 && IsValidPNGFile(localOut) {
 		return localOut
 	}
@@ -274,7 +274,7 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	slog.Warn("Screenshot Tier 1 (/data/local/tmp) failed", "rc", rc1, "err", err1)
 
 	// Tier 2: Direct binary stdout pipe
-	rc2, rawBytes, err2 := runRootBytesT(r, 20*time.Second, "/system/bin/screencap -p")
+	rc2, rawBytes, err2 := runRootBytesT(r, 10*time.Second, "/system/bin/screencap -p")
 	if rc2 == 0 && IsValidPNGBytes(rawBytes) {
 		if err := os.WriteFile(localOut, rawBytes, 0o644); err == nil && IsValidPNGFile(localOut) {
 			return localOut
@@ -294,7 +294,7 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	sdPath := fmt.Sprintf("%s/shot_%s.png", shotDir, uid)
 	qDir := ShellQuote(shotDir)
 	qSD := ShellQuote(sdPath)
-	rc3, _, err3 := runRootT(r, 20*time.Second, fmt.Sprintf("mkdir -p %s && find %s -maxdepth 1 -name 'shot_*.png' -type f -mmin +1440 -delete 2>/dev/null; /system/bin/screencap -p %s && chmod 644 %s", qDir, qDir, qSD, qSD))
+	rc3, _, err3 := runRootT(r, 10*time.Second, fmt.Sprintf("mkdir -p %s && find %s -maxdepth 1 -name 'shot_*.png' -type f -mmin +1440 -delete 2>/dev/null; /system/bin/screencap -p %s && chmod 644 %s", qDir, qDir, qSD, qSD))
 	if rc3 == 0 {
 		if IsValidPNGFile(sdPath) {
 			return sdPath

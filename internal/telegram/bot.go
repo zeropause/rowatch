@@ -353,6 +353,9 @@ func (n *Notifier) APICall(method string, payload map[string]any) (TGAPIResponse
 		}
 		return n.APICall(method, payload)
 	}
+	if method != "getUpdates" {
+		slog.Warn("Telegram API error", "method", method, "desc", out.Description)
+	}
 	return out, EditResult{
 		PermanentGone: IsPermanentMessageGoneError(out.Description),
 		Error:         out.Description,
@@ -731,6 +734,7 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 	saved, hasSaved := b.store.GetPanelMessage(b.cfg.DeviceName)
 	sameChat := hasSaved && saved.ChannelID == b.sender.ChatID()
 	hasShot := shot != ""
+	slog.Info("Panel sync", "chat_id", b.sender.ChatID(), "has_shot", hasShot, "has_saved", sameChat)
 
 	if !forceNew && sameChat {
 		if saved.IsPhoto {
