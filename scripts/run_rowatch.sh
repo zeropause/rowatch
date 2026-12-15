@@ -111,7 +111,17 @@ fi
 # Build automatically if binary is missing and Go is installed
 if [ ! -x "$BIN_PATH" ]; then
     if command -v go >/dev/null 2>&1; then
-        log "Binary not found at $BIN_PATH; building with go..."
+        if [ -z "${GOROOT:-}" ] || [ ! -d "${GOROOT:-}" ]; then
+            for cand in "${PREFIX:-}/lib/go" "/data/data/com.termux/files/usr/lib/go" "/usr/lib/go" "/usr/local/go"; do
+                if [ -n "$cand" ] && [ -d "$cand/src" ]; then
+                    export GOROOT="$cand"
+                    break
+                fi
+            done
+        fi
+        export GOPATH="${GOPATH:-${HOME:-/tmp}/go}"
+        export GOCACHE="${GOCACHE:-${HOME:-/tmp}/.cache/go-build}"
+        log "Binary not found at $BIN_PATH; building with go (GOROOT=${GOROOT:-auto})..."
         mkdir -p "$ROWATCH_DIR/bin"
         CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed."

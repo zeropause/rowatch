@@ -46,6 +46,21 @@ if ! command -v go >/dev/null 2>&1; then
     exit 1
 fi
 
+if [ -z "${GOROOT:-}" ] || [ ! -d "${GOROOT:-}" ]; then
+    for cand in "${PREFIX:-}/lib/go" "/data/data/com.termux/files/usr/lib/go" "/usr/lib/go" "/usr/local/go"; do
+        if [ -n "$cand" ] && [ -d "$cand/src" ]; then
+            export GOROOT="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "${GOPATH:-}" ]; then
+    export GOPATH="${HOME:-/tmp}/go"
+fi
+if [ -z "${GOCACHE:-}" ]; then
+    export GOCACHE="${HOME:-/tmp}/.cache/go-build"
+fi
+
 mkdir -p "$BIN_DIR"
 info "Building native RoWatch binary ($BIN_PATH)..."
 CGO_ENABLED=0 go build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
