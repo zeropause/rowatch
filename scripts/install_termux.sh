@@ -66,7 +66,7 @@ fi
 
 mkdir -p "$BIN_DIR"
 info "Building genuine native Android binary ($BIN_PATH) using $GO_BIN..."
-"$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
+env -u LD_PRELOAD "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch
 chmod +x "$BIN_PATH"
 ok "Built native binary: $BIN_PATH"
 
@@ -112,7 +112,7 @@ if [ "$AUTO_YES" -eq 0 ] && [ -t 0 ]; then
     fi
     case "$RUN_WIZARD" in
         [yY]|[yY][eE][sS])
-            "$BIN_PATH" --setup < /dev/tty
+            env -u LD_PRELOAD "$BIN_PATH" --setup < /dev/tty
             ;;
         *)
             info "Using saved config.json & .env (re-run anytime via: ./bin/rowatch --setup)."

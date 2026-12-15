@@ -127,7 +127,7 @@ if [ ! -x "$BIN_PATH" ]; then
         fi
         log "Binary not found at $BIN_PATH; building native Android binary ($GO_BIN, GOROOT=${GOROOT:-auto})..."
         mkdir -p "$ROWATCH_DIR/bin"
-        "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
+        env -u LD_PRELOAD "$GO_BIN" build -ldflags="-s -w" -o "$BIN_PATH" ./cmd/rowatch >> "$SUPERVISOR_LOG" 2>&1 || {
             log "ERROR: go build failed (run 'bash scripts/install_termux.sh' to install golang + clang)."
             exit 1
         }
@@ -148,7 +148,7 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     START_TS=$(date +%s)
     log "Launching: $BIN_PATH"
 
-    "$BIN_PATH" >> "$SUPERVISOR_LOG" 2>&1 &
+    env -u LD_PRELOAD "$BIN_PATH" >> "$SUPERVISOR_LOG" 2>&1 &
     CHILD_PID=$!
 
     if [ -w "/proc/$CHILD_PID/oom_score_adj" ]; then
