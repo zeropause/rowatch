@@ -3,6 +3,8 @@ package watchdog
 import (
 	"fmt"
 	"log/slog"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,14 +74,18 @@ type Manager struct {
 	onAlert        AlertFunc
 	onStateChange  StateChangeFunc
 
-	mu             sync.RWMutex
-	states         map[string]*InstanceState
-	order          []string
-	cookies        map[string]string
-	lastCookieTry  map[string]int64
-	instLocks      map[string]*sync.Mutex
-	launchLock     sync.Mutex
-	pausedAll      bool
+	mu                     sync.RWMutex
+	states                 map[string]*InstanceState
+	order                  []string
+	cookies                map[string]string
+	lastCookieTry          map[string]int64
+	instLocks              map[string]*sync.Mutex
+	launchLock             sync.Mutex
+	pausedAll              bool
+	networkDownSince       int64
+	outageReconnectPending map[string]bool
+	noUserIDWarned         map[string]bool
+	netProbeFn             func() bool
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -101,10 +107,13 @@ func NewManager(
 		cookieExt:      ext,
 		onAlert:        onAlert,
 		onStateChange:  onStateChange,
-		states:         make(map[string]*InstanceState, len(cfg.Instances)),
-		cookies:        make(map[string]string, len(cfg.Instances)),
-		lastCookieTry:  make(map[string]int64, len(cfg.Instances)),
-		instLocks:      make(map[string]*sync.Mutex, len(cfg.Instances)),
+		states:                 make(map[string]*InstanceState, len(cfg.Instances)),
+		cookies:                make(map[string]string, len(cfg.Instances)),
+		lastCookieTry:          make(map[string]int64, len(cfg.Instances)),
+		instLocks:              make(map[string]*sync.Mutex, len(cfg.Instances)),
+		outageReconnectPending: make(map[string]bool, len(cfg.Instances)),
+		noUserIDWarned:         make(map[string]bool, len(cfg.Instances)),
+		netProbeFn:             defaultNetProbe,
 	}
 	for _, inst := range cfg.Instances {
 		var uidCopy *int64
@@ -272,13 +281,19 @@ func (m *Manager) CheckOnce() {
 		}
 	}
 
-	// Layer 2: Batched Roblox Presence API query (+ one-shot cookie refresh on 401/403)
+	// Layer 2: Batched Roblox Presence API query (+ one-shot cookie refresh on 401/403
+	// + unauthenticated fallback if cookie is expired/invalid)
 	presences := make(map[int64]presence.Result)
+	networkError := false
+	rateLimited := false
+
 	if m.cfg.Watchdog.UsePresenceAPI && len(userIDs) > 0 && m.presenceClient != nil {
 		presences = m.presenceClient.GetPresences(userIDs, firstCookie)
-		if m.presenceClient.CookieRefreshNeeded() && m.cfg.Watchdog.ExtractCookiesFromRoot {
-			for _, t := range targets {
-				m.resolveIdentity(t.inst, true)
+		if m.presenceClient.CookieRefreshNeeded() {
+			if m.cfg.Watchdog.ExtractCookiesFromRoot {
+				for _, t := range targets {
+					m.resolveIdentity(t.inst, true)
+				}
 			}
 			m.mu.RLock()
 			var newCookie string
@@ -291,9 +306,72 @@ func (m *Manager) CheckOnce() {
 			m.mu.RUnlock()
 			if newCookie != "" && newCookie != firstCookie {
 				presences = m.presenceClient.GetPresences(userIDs, newCookie)
+			} else if firstCookie != "" {
+				// Fallback to public unauthenticated Presence API so Offline/Online/InGame still works
+				slog.Warn("Roblox cookie rejected (401/403); falling back to unauthenticated Presence API")
+				presences = m.presenceClient.GetPresences(userIDs, "")
 			}
 		}
+
+		// Inspect whether the batch call failed due to network outage vs HTTP 429 rate limit
+		anyValid := false
+		for _, pr := range presences {
+			if pr.PresenceType != presence.PresenceUnknown {
+				anyValid = true
+				break
+			}
+			if pr.Error != "" {
+				low := strings.ToLower(pr.Error)
+				if strings.Contains(low, "429") || strings.Contains(low, "rate limit") {
+					rateLimited = true
+				} else if !pr.AuthFailed {
+					networkError = true
+				}
+			}
+		}
+		if anyValid {
+			networkError = false
+			rateLimited = false
+		}
+	} else if m.cfg.Watchdog.UsePresenceAPI && len(userIDs) == 0 && m.presenceClient != nil {
+		// No user_id/cookie available yet; probe internet reachability directly so we still
+		// detect internet outages and reconnect Roblox (Error 277) once internet returns.
+		if m.netProbeFn != nil && !m.netProbeFn() {
+			networkError = true
+		}
 	}
+
+	// Track internet outage state across ticks
+	m.mu.Lock()
+	if networkError {
+		if m.networkDownSince == 0 {
+			m.networkDownSince = now
+			slog.Warn("Internet / Roblox API unreachable; pausing reconnects until connection recovers")
+			m.mu.Unlock()
+			m.emitAlert("warning", "Network Offline", "Waiting for internet to recover before reconnecting")
+			m.mu.Lock()
+		}
+		// Mark all currently alive instances as needing reconnect/verification once internet returns
+		for _, t := range targets {
+			if t.st.ProcessAlive {
+				m.outageReconnectPending[t.inst.Package] = true
+			}
+			t.st.Status = StatusDegraded
+			t.st.LastError = "Network offline (waiting for recovery)"
+		}
+		m.mu.Unlock()
+		m.emitStateChange()
+		return
+	}
+	if m.networkDownSince != 0 {
+		downSec := now - m.networkDownSince
+		m.networkDownSince = 0
+		slog.Info("Internet connectivity recovered", "downtime_sec", downSec)
+		m.mu.Unlock()
+		m.emitAlert("info", "Network Recovered", fmt.Sprintf("Offline for %ds — checking Roblox status", downSec))
+		m.mu.Lock()
+	}
+	m.mu.Unlock()
 
 	// Evaluate health and trigger reconnects if needed
 	for _, t := range targets {
@@ -314,19 +392,61 @@ func (m *Manager) CheckOnce() {
 			continue
 		}
 
+		pendingOutage := m.outageReconnectPending[t.inst.Package]
 		failReason := ""
+		immediateReconnect := false
+
 		if !st.ProcessAlive {
 			failReason = "Android process not running"
+			immediateReconnect = true
 		} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID != nil {
 			if pr, ok := presences[*st.UserID]; ok {
-				st.PresenceType = pr.PresenceType
-				st.LastLocation = pr.LastLocation
-				st.PlaceID = pr.PlaceID
-				if pr.PresenceType != presence.PresenceUnknown && pr.PresenceType != presence.PresenceInGame {
-					failReason = fmt.Sprintf("Presence is %s (not IN_GAME)", pr.PresenceType.String())
-				} else if t.inst.ExpectedPlaceID != nil && pr.PlaceID != nil && *pr.PlaceID != *t.inst.ExpectedPlaceID {
-					failReason = fmt.Sprintf("Wrong Place ID (%d != %d)", *pr.PlaceID, *t.inst.ExpectedPlaceID)
+				if pr.PresenceType != presence.PresenceUnknown {
+					st.PresenceType = pr.PresenceType
+					st.LastLocation = pr.LastLocation
+					st.PlaceID = pr.PlaceID
 				}
+				if pr.PresenceType == presence.PresenceInGame {
+					if t.inst.ExpectedPlaceID != nil && pr.PlaceID != nil && *pr.PlaceID != *t.inst.ExpectedPlaceID {
+						failReason = fmt.Sprintf("Wrong Place ID (%d != %d)", *pr.PlaceID, *t.inst.ExpectedPlaceID)
+					} else {
+						delete(m.outageReconnectPending, t.inst.Package)
+					}
+				} else if pr.PresenceType != presence.PresenceUnknown {
+					failReason = fmt.Sprintf("Presence is %s (not IN_GAME)", pr.PresenceType.String())
+					if pendingOutage {
+						// Returning from internet outage while NOT in-game -> Roblox is likely on Error 277;
+						// reconnect immediately instead of waiting fail_threshold cycles.
+						failReason = fmt.Sprintf("Not in-game (%s) after network outage", pr.PresenceType.String())
+						immediateReconnect = true
+					}
+				} else {
+					// PresenceUnknown (e.g. HTTP 429 or transient error): do NOT reset ConsecutiveFailures
+					// and do NOT falsely mark HEALTHY.
+					if rateLimited {
+						st.Status = StatusDegraded
+						st.LastError = "Presence API rate limited (429)"
+						m.mu.Unlock()
+						continue
+					}
+					if pendingOutage {
+						failReason = "Presence unknown after network outage"
+						immediateReconnect = true
+					} else {
+						st.Status = StatusDegraded
+						st.LastError = "Presence check returned unknown"
+						m.mu.Unlock()
+						continue
+					}
+				}
+			}
+		} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID == nil {
+			if pendingOutage {
+				failReason = "Network recovered (no user_id to verify in-game)"
+				immediateReconnect = true
+			} else if !m.noUserIDWarned[t.inst.Package] {
+				m.noUserIDWarned[t.inst.Package] = true
+				slog.Warn("Presence API enabled but user_id/cookie unavailable; set 'user_id' in config.json", "pkg", t.inst.Package)
 			}
 		}
 
@@ -342,7 +462,12 @@ func (m *Manager) CheckOnce() {
 			st.ConsecutiveFailures = 0
 			st.Status = StatusHealthy
 			st.LastHealthyTS = now
-			st.LastError = ""
+			if m.cfg.Watchdog.UsePresenceAPI && st.UserID == nil && m.presenceClient != nil {
+				st.LastError = "PID OK (set user_id in config.json for Presence check)"
+			} else {
+				st.LastError = ""
+			}
+			delete(m.outageReconnectPending, t.inst.Package)
 			m.mu.Unlock()
 			if wasDown {
 				m.emitStateChange()
@@ -352,15 +477,16 @@ func (m *Manager) CheckOnce() {
 
 		st.ConsecutiveFailures++
 		st.LastError = failReason
-		// If the Android process itself is completely dead, reconnect immediately instead of waiting
-		// multiple check_interval_sec cycles (fail_threshold still guards Presence API hiccups).
-		if st.ProcessAlive && st.ConsecutiveFailures < m.cfg.Watchdog.FailThreshold {
+		// Reconnect immediately if process is dead or recovering from a network outage;
+		// otherwise wait for fail_threshold consecutive Presence API failures.
+		if !immediateReconnect && st.ConsecutiveFailures < m.cfg.Watchdog.FailThreshold {
 			st.Status = StatusDegraded
 			m.mu.Unlock()
 			m.emitStateChange()
 			continue
 		}
 
+		delete(m.outageReconnectPending, t.inst.Package)
 		st.Status = StatusDown
 		m.mu.Unlock()
 
@@ -508,6 +634,18 @@ func (m *Manager) GetStates() []InstanceState {
 		}
 	}
 	return out
+}
+
+// defaultNetProbe performs a lightweight TCP connectivity check to Roblox/Cloudflare.
+func defaultNetProbe() bool {
+	for _, addr := range []string{"presence.roblox.com:443", "1.1.1.1:443"} {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
 }
 
 // GetState returns a copy of a single InstanceState.

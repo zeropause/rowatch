@@ -86,3 +86,103 @@ func TestWatchdogCheckOnceHealthyAndReconnect(t *testing.T) {
 		t.Fatalf("expected 1 launch at threshold, got %d", runner.launched.Load())
 	}
 }
+
+func TestWatchdogNetworkOutageThenImmediateReconnectOnRecovery(t *testing.T) {
+	var mode atomic.Int32 // 0=online(InGame), 1=503(outage), 2=online(Offline)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"userPresences": []map[string]any{
+					{"userId": 1001, "userPresenceType": 0, "lastLocation": "Offline"},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"userPresences": []map[string]any{
+					{"userId": 1001, "userPresenceType": 2, "lastLocation": "Game"},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	runner := &wdRunner{}
+	runner.alive.Store(true)
+	ctrl := &android.Controller{Runner: runner}
+	pres := presence.NewClient()
+	pres.SetEndpointsForTest(srv.URL+"/auth", srv.URL)
+
+	uid := int64(1001)
+	cfg := config.DefaultAppConfig()
+	cfg.PrivateURL = "roblox://placeId=1"
+	cfg.Watchdog.FailThreshold = 3
+	cfg.Watchdog.PostLaunchWaitSec = 0
+	cfg.Watchdog.LaunchGracePeriodSec = 0
+	cfg.Watchdog.ExtractCookiesFromRoot = false
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1", UserID: &uid}}
+
+	mgr := watchdog.NewManager(cfg, ctrl, pres, nil, nil, nil)
+
+	// 1. Healthy initially
+	mgr.CheckOnce()
+	st, _ := mgr.GetState("com.roblox.client")
+	if st.Status != watchdog.StatusHealthy || runner.launched.Load() != 0 {
+		t.Fatalf("expected healthy initially, got %s launches=%d", st.Status, runner.launched.Load())
+	}
+
+	// 2. Internet/API goes down -> degraded, does NOT launch while offline
+	mode.Store(1)
+	mgr.CheckOnce()
+	st, _ = mgr.GetState("com.roblox.client")
+	if st.Status != watchdog.StatusDegraded || runner.launched.Load() != 0 {
+		t.Fatalf("expected degraded during outage with 0 launches, got %s launches=%d", st.Status, runner.launched.Load())
+	}
+
+	// 3. Internet recovers, Roblox is OFFLINE (Error 277) -> IMMEDIATELY reconnects on 1st check (even though FailThreshold=3)
+	mode.Store(2)
+	mgr.CheckOnce()
+	if runner.launched.Load() != 1 {
+		t.Fatalf("expected immediate reconnect on recovery when OFFLINE, got %d launches", runner.launched.Load())
+	}
+}
+
+func TestWatchdogExpiredCookieFallsBackToUnauthenticatedPresence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userPresences": []map[string]any{
+				{"userId": 1001, "userPresenceType": 0, "lastLocation": "Offline"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	runner := &wdRunner{}
+	runner.alive.Store(true)
+	ctrl := &android.Controller{Runner: runner}
+	pres := presence.NewClient()
+	pres.SetEndpointsForTest(srv.URL+"/auth", srv.URL)
+
+	uid := int64(1001)
+	cfg := config.DefaultAppConfig()
+	cfg.PrivateURL = "roblox://placeId=1"
+	cfg.Watchdog.FailThreshold = 1
+	cfg.Watchdog.PostLaunchWaitSec = 0
+	cfg.Watchdog.LaunchGracePeriodSec = 0
+	cfg.Watchdog.ExtractCookiesFromRoot = false
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1", UserID: &uid, Cookie: "EXPIRED"}}
+
+	mgr := watchdog.NewManager(cfg, ctrl, pres, nil, nil, nil)
+	mgr.CheckOnce()
+	if runner.launched.Load() != 1 {
+		t.Fatalf("expected fallback to unauthenticated presence to detect OFFLINE and reconnect, got %d launches", runner.launched.Load())
+	}
+}
+
