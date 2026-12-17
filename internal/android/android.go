@@ -235,24 +235,33 @@ func CleanupLocalTempShots(dir string, maxAge time.Duration) {
 
 func (c *Controller) ensureDisplayAwake() {
 	r := c.runner()
-	rc, out, _ := runRootT(r, 6*time.Second, "dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power:' | head -n 4")
+	rc, out, _ := runRootT(r, 3*time.Second, "dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power:' | head -n 4")
 	if rc != 0 || strings.TrimSpace(out) == "" {
-		rc, out, _ = runRootT(r, 6*time.Second, "dumpsys display 2>/dev/null | grep -E 'mScreenState=|state=' | head -n 4")
+		_, out, _ = runRootT(r, 3*time.Second, "dumpsys display 2>/dev/null | grep -E 'mScreenState=|state=' | head -n 4")
 	}
 	lower := strings.ToLower(out)
 	if strings.Contains(lower, "asleep") || strings.Contains(lower, "dozing") || strings.Contains(lower, "state=off") {
 		slog.Info("Display appears asleep; waking screen before screenshot")
-		_, _, _ = runRootT(r, 6*time.Second, "svc power stayon true; input keyevent 224")
+		_, _, _ = runRootT(r, 3*time.Second, "svc power stayon true; input keyevent 224")
 		time.Sleep(400 * time.Millisecond)
 	}
 }
 
+func logScreenshotCaptured(tier, path string, start time.Time) {
+	var kb int64
+	if info, err := os.Stat(path); err == nil {
+		kb = info.Size() / 1024
+	}
+	slog.Info("Screenshot captured", "tier", tier, "kb", kb, "ms", time.Since(start).Milliseconds())
+}
+
 // CaptureScreenshot captures a PNG screenshot using a 3-tier pipeline avoiding /sdcard FUSE issues.
 func (c *Controller) CaptureScreenshot(shotDir string) string {
+	start := time.Now()
 	r := c.runner()
 	tmpDir := os.TempDir()
 	CleanupLocalTempShots(tmpDir, 10*time.Minute)
-	_, _, _ = runRootT(r, 8*time.Second, "find /data/local/tmp -maxdepth 1 -name 'rowatch_cap_*.png' -type f -mmin +10 -delete 2>/dev/null")
+	_, _, _ = runRootT(r, 3*time.Second, "find /data/local/tmp -maxdepth 1 -name 'rowatch_cap_*.png' -type f -mmin +10 -delete 2>/dev/null")
 
 	c.ensureDisplayAwake()
 
@@ -263,8 +272,9 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	stagePath := "/data/local/tmp/rowatch_cap_" + uid + ".png"
 	qStage := ShellQuote(stagePath)
 	qLocal := ShellQuote(localOut)
-	rc1, _, err1 := runRootT(r, 10*time.Second, fmt.Sprintf("/system/bin/screencap -p %s && cp %s %s && chmod 644 %s; rc=$?; rm -f %s; exit $rc", qStage, qStage, qLocal, qLocal, qStage))
+	rc1, _, err1 := runRootT(r, 8*time.Second, fmt.Sprintf("/system/bin/screencap -p %s && cp %s %s && chmod 644 %s; rc=$?; rm -f %s; exit $rc", qStage, qStage, qLocal, qLocal, qStage))
 	if rc1 == 0 && IsValidPNGFile(localOut) {
+		logScreenshotCaptured("tier1_staging", localOut, start)
 		return localOut
 	}
 	_ = os.Remove(localOut)
@@ -274,9 +284,10 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	slog.Warn("Screenshot Tier 1 (/data/local/tmp) failed", "rc", rc1, "err", err1)
 
 	// Tier 2: Direct binary stdout pipe
-	rc2, rawBytes, err2 := runRootBytesT(r, 10*time.Second, "/system/bin/screencap -p")
+	rc2, rawBytes, err2 := runRootBytesT(r, 8*time.Second, "/system/bin/screencap -p")
 	if rc2 == 0 && IsValidPNGBytes(rawBytes) {
 		if err := os.WriteFile(localOut, rawBytes, 0o644); err == nil && IsValidPNGFile(localOut) {
+			logScreenshotCaptured("tier2_stdout", localOut, start)
 			return localOut
 		}
 		_ = os.Remove(localOut)
@@ -294,13 +305,15 @@ func (c *Controller) CaptureScreenshot(shotDir string) string {
 	sdPath := fmt.Sprintf("%s/shot_%s.png", shotDir, uid)
 	qDir := ShellQuote(shotDir)
 	qSD := ShellQuote(sdPath)
-	rc3, _, err3 := runRootT(r, 10*time.Second, fmt.Sprintf("mkdir -p %s && find %s -maxdepth 1 -name 'shot_*.png' -type f -mmin +1440 -delete 2>/dev/null; /system/bin/screencap -p %s && chmod 644 %s", qDir, qDir, qSD, qSD))
+	rc3, _, err3 := runRootT(r, 8*time.Second, fmt.Sprintf("mkdir -p %s && find %s -maxdepth 1 -name 'shot_*.png' -type f -mmin +1440 -delete 2>/dev/null; /system/bin/screencap -p %s && chmod 644 %s", qDir, qDir, qSD, qSD))
 	if rc3 == 0 {
 		if IsValidPNGFile(sdPath) {
+			logScreenshotCaptured("tier3_shot_dir", sdPath, start)
 			return sdPath
 		}
-		rcCp, _, _ := runRootT(r, 10*time.Second, fmt.Sprintf("cp %s %s && chmod 644 %s; rm -f %s", qSD, qLocal, qLocal, qSD))
+		rcCp, _, _ := runRootT(r, 8*time.Second, fmt.Sprintf("cp %s %s && chmod 644 %s; rm -f %s", qSD, qLocal, qLocal, qSD))
 		if rcCp == 0 && IsValidPNGFile(localOut) {
+			logScreenshotCaptured("tier3_shot_dir_cp", localOut, start)
 			return localOut
 		}
 		_ = os.Remove(localOut)
@@ -314,7 +327,7 @@ func (c *Controller) readProcOrRoot(path string) string {
 	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
 		return string(raw)
 	}
-	rc, out, _ := runRootT(c.runner(), 5*time.Second, "cat "+ShellQuote(path))
+	rc, out, _ := runRootT(c.runner(), 2*time.Second, "cat "+ShellQuote(path))
 	if rc == 0 {
 		return out
 	}
@@ -347,13 +360,87 @@ func parseProcStatCPU(text string) (idle, total uint64, ok bool) {
 	return 0, 0, false
 }
 
+const metricsSectionPrefix = "===ROWATCH_SECTION:"
+
+type metricSource struct {
+	key  string
+	path string
+}
+
+var staticMetricSources = []metricSource{
+	{key: "meminfo", path: "/proc/meminfo"},
+	{key: "uptime", path: "/proc/uptime"},
+	{key: "bat_temp", path: "/sys/class/power_supply/battery/temp"},
+	{key: "bms_temp", path: "/sys/class/power_supply/bms/temp"},
+	{key: "thermal_temp", path: "/sys/class/thermal/thermal_zone0/temp"},
+}
+
+func parseBatchedSections(raw string) map[string]string {
+	sections := make(map[string]string)
+	var curKey string
+	var curBuf strings.Builder
+	flush := func() {
+		if curKey != "" {
+			sections[curKey] = strings.TrimSpace(curBuf.String())
+		}
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, metricsSectionPrefix) && strings.HasSuffix(trimmed, "===") {
+			flush()
+			curKey = strings.TrimSuffix(strings.TrimPrefix(trimmed, metricsSectionPrefix), "===")
+			curBuf.Reset()
+			continue
+		}
+		if curKey != "" {
+			if curBuf.Len() > 0 {
+				curBuf.WriteByte('\n')
+			}
+			curBuf.WriteString(line)
+		}
+	}
+	flush()
+	return sections
+}
+
+func (c *Controller) readStaticMetricFiles() map[string]string {
+	values := make(map[string]string, len(staticMetricSources))
+	var missing []metricSource
+	for _, src := range staticMetricSources {
+		if raw, err := os.ReadFile(src.path); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			values[src.key] = string(raw)
+		} else {
+			missing = append(missing, src)
+		}
+	}
+	if len(missing) == 0 {
+		return values
+	}
+
+	var cmd strings.Builder
+	for _, src := range missing {
+		fmt.Fprintf(&cmd, "printf '\\n%s%s===\\n'; cat %s 2>/dev/null; ", metricsSectionPrefix, src.key, ShellQuote(src.path))
+	}
+	cmd.WriteString("true")
+
+	_, out, _ := runRootT(c.runner(), 2*time.Second, cmd.String())
+	if out != "" {
+		for k, v := range parseBatchedSections(out) {
+			if v != "" {
+				values[k] = v
+			}
+		}
+	}
+	return values
+}
+
 // GetSystemMetrics collects CPU%, RAM GB, uptime hours, and optional battery/SoC temp.
 func (c *Controller) GetSystemMetrics() SystemMetrics {
 	var m SystemMetrics
 
 	if s1 := c.readProcOrRoot("/proc/stat"); s1 != "" {
 		if idle1, tot1, ok1 := parseProcStatCPU(s1); ok1 {
-			time.Sleep(1 * time.Second)
+			time.Sleep(500 * time.Millisecond)
 			if s2 := c.readProcOrRoot("/proc/stat"); s2 != "" {
 				if idle2, tot2, ok2 := parseProcStatCPU(s2); ok2 && tot2 > tot1 {
 					dIdle := float64(idle2 - idle1)
@@ -370,7 +457,9 @@ func (c *Controller) GetSystemMetrics() SystemMetrics {
 		}
 	}
 
-	if mem := c.readProcOrRoot("/proc/meminfo"); mem != "" {
+	files := c.readStaticMetricFiles()
+
+	if mem := files["meminfo"]; mem != "" {
 		var totalKB, availKB, freeKB, bufKB, cachedKB, sreclaimKB float64
 		hasAvail := false
 		for _, line := range strings.Split(mem, "\n") {
@@ -412,7 +501,7 @@ func (c *Controller) GetSystemMetrics() SystemMetrics {
 		}
 	}
 
-	if up := c.readProcOrRoot("/proc/uptime"); up != "" {
+	if up := files["uptime"]; up != "" {
 		fields := strings.Fields(up)
 		if len(fields) >= 1 {
 			if sec, err := strconv.ParseFloat(fields[0], 64); err == nil {
@@ -421,8 +510,8 @@ func (c *Controller) GetSystemMetrics() SystemMetrics {
 		}
 	}
 
-	for _, p := range []string{"/sys/class/power_supply/battery/temp", "/sys/class/power_supply/bms/temp"} {
-		if raw := strings.TrimSpace(c.readProcOrRoot(p)); raw != "" {
+	for _, key := range []string{"bat_temp", "bms_temp"} {
+		if raw := strings.TrimSpace(files[key]); raw != "" {
 			if v, err := strconv.ParseFloat(raw, 64); err == nil {
 				if v > 100 || v < -100 {
 					v /= 10.0
@@ -434,7 +523,7 @@ func (c *Controller) GetSystemMetrics() SystemMetrics {
 		}
 	}
 	if m.BatteryTempC == nil {
-		if raw := strings.TrimSpace(c.readProcOrRoot("/sys/class/thermal/thermal_zone0/temp")); raw != "" {
+		if raw := strings.TrimSpace(files["thermal_temp"]); raw != "" {
 			if v, err := strconv.ParseFloat(raw, 64); err == nil {
 				if v > 1000 || v < -1000 {
 					v /= 1000.0

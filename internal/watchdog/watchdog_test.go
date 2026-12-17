@@ -1,12 +1,17 @@
 package watchdog_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zeropause/rowatch/internal/android"
 	"github.com/zeropause/rowatch/internal/config"
@@ -15,8 +20,9 @@ import (
 )
 
 type wdRunner struct {
-	alive    atomic.Bool
-	launched atomic.Int32
+	alive       atomic.Bool
+	launched    atomic.Int32
+	onForceStop func()
 }
 
 func (r *wdRunner) RunRoot(_ context.Context, cmd string) (int, string, string) {
@@ -25,6 +31,12 @@ func (r *wdRunner) RunRoot(_ context.Context, cmd string) (int, string, string) 
 			return 0, "999\n", ""
 		}
 		return 1, "", ""
+	}
+	if strings.HasPrefix(cmd, "am force-stop") {
+		if r.onForceStop != nil {
+			r.onForceStop()
+		}
+		return 0, "", ""
 	}
 	if len(cmd) >= 8 && cmd[:8] == "am start" {
 		r.launched.Add(1)
@@ -179,6 +191,92 @@ func TestWatchdogExpiredCookieFallsBackToUnauthenticatedPresence(t *testing.T) {
 	mgr.CheckOnce()
 	if runner.launched.Load() != 1 {
 		t.Fatalf("expected fallback to unauthenticated presence to detect OFFLINE and reconnect, got %d launches", runner.launched.Load())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestWatchdogCheckOnceLogsHeartbeat(t *testing.T) {
+	var logBuf syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+
+	runner := &wdRunner{}
+	runner.alive.Store(true)
+	ctrl := &android.Controller{Runner: runner}
+
+	cfg := config.DefaultAppConfig()
+	cfg.PrivateURL = "roblox://placeId=1"
+	cfg.Watchdog.UsePresenceAPI = false
+	cfg.Watchdog.ExtractCookiesFromRoot = false
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "Main"}}
+
+	mgr := watchdog.NewManager(cfg, ctrl, nil, nil, nil, nil)
+	mgr.CheckOnce()
+
+	out := logBuf.String()
+	for _, want := range []string{`msg="Watchdog check"`, "label=Main", "pid_alive=true", "presence=UNKNOWN", "status=healthy", "failures=0", "restarts=0"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected heartbeat log to contain %q, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestWatchdogStopInterruptsReconnectSleep(t *testing.T) {
+	forceStopped := make(chan struct{}, 1)
+	runner := &wdRunner{
+		onForceStop: func() {
+			select {
+			case forceStopped <- struct{}{}:
+			default:
+			}
+		},
+	}
+	runner.alive.Store(false)
+	ctrl := &android.Controller{Runner: runner}
+
+	cfg := config.DefaultAppConfig()
+	cfg.PrivateURL = "roblox://placeId=1"
+	cfg.Watchdog.UsePresenceAPI = false
+	cfg.Watchdog.ExtractCookiesFromRoot = false
+	cfg.Watchdog.CheckIntervalSec = 60
+	cfg.Watchdog.PostLaunchWaitSec = 10
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1"}}
+
+	mgr := watchdog.NewManager(cfg, ctrl, nil, nil, nil, nil)
+	mgr.Start()
+
+	select {
+	case <-forceStopped:
+	case <-time.After(2 * time.Second):
+		mgr.Stop()
+		t.Fatal("timed out waiting for ForceStop during initial check")
+	}
+
+	start := time.Now()
+	mgr.Stop()
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected Stop() to interrupt reconnect sleep promptly, took %v", elapsed)
+	}
+	if runner.launched.Load() != 0 {
+		t.Fatalf("expected launch to be aborted when stopped mid-reconnect, got %d launches", runner.launched.Load())
 	}
 }
 

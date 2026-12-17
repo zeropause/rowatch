@@ -87,8 +87,9 @@ type Manager struct {
 	noUserIDWarned         map[string]bool
 	netProbeFn             func() bool
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh  chan struct{}
+	stopped bool
+	wg      sync.WaitGroup
 }
 
 // NewManager creates a WatchdogManager for cfg.
@@ -143,17 +144,22 @@ func (m *Manager) Start() {
 		m.mu.Unlock()
 		return
 	}
-	m.stopCh = make(chan struct{})
+	ch := make(chan struct{})
+	m.stopCh = ch
+	m.stopped = false
 	m.wg.Add(1)
 	m.mu.Unlock()
 
-	go m.loop()
+	go m.loop(ch)
 }
 
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	ch := m.stopCh
 	m.stopCh = nil
+	if ch != nil {
+		m.stopped = true
+	}
 	m.mu.Unlock()
 	if ch != nil {
 		close(ch)
@@ -161,17 +167,87 @@ func (m *Manager) Stop() {
 	m.wg.Wait()
 }
 
-func (m *Manager) loop() {
+func (m *Manager) stopSignal() (<-chan struct{}, bool) {
+	m.mu.RLock()
+	ch, stopped := m.stopCh, m.stopped
+	m.mu.RUnlock()
+	return ch, stopped
+}
+
+func (m *Manager) isStopped() bool {
+	_, stopped := m.stopSignal()
+	return stopped
+}
+
+// sleepOrStop waits for d or until Stop() is called.
+// It returns true if the full duration elapsed, or false if interrupted by Stop().
+func (m *Manager) sleepOrStop(d time.Duration) bool {
+	if d <= 0 {
+		return !m.isStopped()
+	}
+	ch, stopped := m.stopSignal()
+	if stopped {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ch == nil {
+		<-timer.C
+		return true
+	}
+	select {
+	case <-ch:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (m *Manager) logInstanceSummary(pkg string) {
+	m.mu.RLock()
+	st, ok := m.states[pkg]
+	if !ok {
+		m.mu.RUnlock()
+		return
+	}
+	label := st.Label
+	alive := st.ProcessAlive
+	pres := st.PresenceType.String()
+	status := string(st.Status)
+	failures := st.ConsecutiveFailures
+	restarts := st.RestartCount
+	m.mu.RUnlock()
+
+	slog.Info("Watchdog check",
+		"label", label,
+		"pid_alive", alive,
+		"presence", pres,
+		"status", status,
+		"failures", failures,
+		"restarts", restarts,
+	)
+}
+
+func (m *Manager) loop(stopCh chan struct{}) {
 	defer m.wg.Done()
 	m.CheckOnce()
 
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
 	interval := time.Duration(m.cfg.Watchdog.CheckIntervalSec) * time.Second
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-m.stopCh:
+		case <-stopCh:
 			return
 		case <-ticker.C:
 			m.CheckOnce()
@@ -239,7 +315,7 @@ func (m *Manager) resolveIdentity(inst config.InstanceConfig, forceRefresh bool)
 
 // CheckOnce runs one full 2-layer health check cycle across all non-paused instances.
 func (m *Manager) CheckOnce() {
-	if m.IsAllPaused() {
+	if m.IsAllPaused() || m.isStopped() {
 		return
 	}
 
@@ -266,6 +342,9 @@ func (m *Manager) CheckOnce() {
 	var userIDs []int64
 	var firstCookie string
 	for _, t := range targets {
+		if m.isStopped() {
+			return
+		}
 		alive := false
 		func() {
 			defer func() {
@@ -292,6 +371,10 @@ func (m *Manager) CheckOnce() {
 			}
 			m.mu.RUnlock()
 		}
+	}
+
+	if m.isStopped() {
+		return
 	}
 
 	// Layer 2: Batched Roblox Presence API query (+ one-shot cookie refresh on 401/403
@@ -374,6 +457,9 @@ func (m *Manager) CheckOnce() {
 		}
 		m.mu.Unlock()
 		m.emitStateChange()
+		for _, t := range targets {
+			m.logInstanceSummary(t.inst.Package)
+		}
 		return
 	}
 	if m.networkDownSince != 0 {
@@ -388,6 +474,9 @@ func (m *Manager) CheckOnce() {
 
 	// Evaluate health and trigger reconnects if needed
 	for _, t := range targets {
+		if m.isStopped() {
+			return
+		}
 		st := t.st
 		m.mu.Lock()
 		if st.LastLaunchTS > 0 && (now-st.LastLaunchTS) < int64(m.cfg.Watchdog.LaunchGracePeriodSec) {
@@ -514,10 +603,19 @@ func (m *Manager) CheckOnce() {
 		m.emitAlert("warning", fmt.Sprintf("Reconnecting %s", st.Label), failReason)
 		m.ReconnectInstance(t.inst.Package, failReason)
 	}
+
+	if !m.isStopped() {
+		for _, t := range targets {
+			m.logInstanceSummary(t.inst.Package)
+		}
+	}
 }
 
 // ReconnectInstance force-stops and relaunches pkg safely under per-instance & global launch locks.
 func (m *Manager) ReconnectInstance(pkg, reason string) (bool, string) {
+	if m.isStopped() {
+		return false, "Watchdog stopped"
+	}
 	m.mu.RLock()
 	instLock, ok := m.instLocks[pkg]
 	st := m.states[pkg]
@@ -546,10 +644,24 @@ func (m *Manager) ReconnectInstance(pkg, reason string) (bool, string) {
 	m.emitStateChange()
 
 	m.launchLock.Lock()
+	if m.isStopped() {
+		m.launchLock.Unlock()
+		return false, "Watchdog stopped"
+	}
 	m.android.ForceStop(pkg)
-	time.Sleep(1 * time.Second)
+	if !m.sleepOrStop(1 * time.Second) {
+		m.launchLock.Unlock()
+		m.mu.Lock()
+		st.Status = StatusDown
+		st.LastError = "Reconnect interrupted by shutdown"
+		m.mu.Unlock()
+		return false, "Reconnect interrupted by shutdown"
+	}
 	url := m.cfg.GetEffectiveURL(*targetCfg)
-	okLaunch, detail := m.android.LaunchRoblox(pkg, url, m.cfg.Watchdog.PostLaunchWaitSec)
+	okLaunch, detail := m.android.LaunchRoblox(pkg, url, 0)
+	if okLaunch && m.cfg.Watchdog.PostLaunchWaitSec > 0 {
+		_ = m.sleepOrStop(time.Duration(m.cfg.Watchdog.PostLaunchWaitSec) * time.Second)
+	}
 	m.launchLock.Unlock()
 
 	now := time.Now().Unix()
@@ -599,6 +711,9 @@ type ReconnectResult struct {
 func (m *Manager) ReconnectAll(reason string) []ReconnectResult {
 	results := make([]ReconnectResult, 0, len(m.cfg.Instances))
 	for _, inst := range m.cfg.Instances {
+		if m.isStopped() {
+			break
+		}
 		ok, detail := m.ReconnectInstance(inst.Package, reason)
 		results = append(results, ReconnectResult{Package: inst.Package, OK: ok, Detail: detail})
 	}

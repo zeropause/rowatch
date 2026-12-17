@@ -93,16 +93,19 @@ if [ ! -x "$RUN_SCRIPT" ]; then
     fi
 fi
 
-# Ensure a valid writable TMPDIR exists for Python / SQLite temp copies
+# Ensure a valid writable TMPDIR exists for Go / SQLite temp files
 ROWATCH_TMPDIR="$TERMUX_PREFIX/tmp"
 if [ ! -d "$ROWATCH_TMPDIR" ]; then
-    mkdir -p "$ROWATCH_TMPDIR" 2>/dev/null || ROWATCH_TMPDIR="/data/local/tmp"
+    mkdir -p "$ROWATCH_TMPDIR" 2>/dev/null || true
+fi
+if [ ! -d "$ROWATCH_TMPDIR" ] || [ ! -w "$ROWATCH_TMPDIR" ]; then
+    ROWATCH_TMPDIR="/data/local/tmp"
 fi
 
 log "Launching $RUN_SCRIPT in clean Termux environment..."
 
 # 6. Launch supervisor in clean Termux environment
-# Secrets are loaded from $ROWATCH_DIR/.env by python-dotenv at runtime.
+# Secrets are loaded from $ROWATCH_DIR/.env by RoWatch at runtime.
 BASH_BIN="$TERMUX_PREFIX/bin/bash"
 if [ ! -x "$BASH_BIN" ]; then
     BASH_BIN="$(command -v bash 2>/dev/null || echo /system/bin/sh)"

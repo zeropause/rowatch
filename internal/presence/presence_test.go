@@ -1,11 +1,14 @@
 package presence_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/zeropause/rowatch/internal/android"
 	"github.com/zeropause/rowatch/internal/presence"
 )
 
@@ -53,5 +56,104 @@ func TestClientPresenceAndAuthRefresh(t *testing.T) {
 	_ = c.GetPresences([]int64{1001}, "RATE")
 	if c.RateLimitRemainingSec() <= 0 {
 		t.Fatal("expected active rate limit window after HTTP 429")
+	}
+}
+
+type fakeRootRunner struct {
+	rc       int
+	out      string
+	deadline time.Time
+	hasDL    bool
+}
+
+func (f *fakeRootRunner) RunRoot(ctx context.Context, _ string) (int, string, string) {
+	f.deadline, f.hasDL = ctx.Deadline()
+	return f.rc, f.out, ""
+}
+
+func (f *fakeRootRunner) RunRootBytes(ctx context.Context, cmd string) (int, []byte, string) {
+	rc, out, err := f.RunRoot(ctx, cmd)
+	return rc, []byte(out), err
+}
+
+func TestExtractUserIDFromAppData(t *testing.T) {
+	cases := []struct {
+		name   string
+		rc     int
+		out    string
+		wantID int64
+		wantOK bool
+	}{
+		{
+			name:   "xml_value_attr",
+			out:    `<long name="rbx_user_id" value="123456789" />`,
+			wantID: 123456789,
+			wantOK: true,
+		},
+		{
+			name:   "xml_string_element",
+			out:    `<string name="UserId">987654321</string>`,
+			wantID: 987654321,
+			wantOK: true,
+		},
+		{
+			name:   "json_numeric_log",
+			out:    `2026-01-01 INFO {"userId": 555666777, "status": "ok"}`,
+			wantID: 555666777,
+			wantOK: true,
+		},
+		{
+			name:   "json_string_log",
+			out:    `{"user_id": "444333222"}`,
+			wantID: 444333222,
+			wantOK: true,
+		},
+		{
+			name:   "skips_tiny_id_for_valid_id",
+			out:    `<long name="user_id" value="1000" />` + "\n" + `<long name="user_id" value="12345678" />`,
+			wantID: 12345678,
+			wantOK: true,
+		},
+		{
+			name:   "rejects_zero",
+			out:    `{"userId": 0}`,
+			wantOK: false,
+		},
+		{
+			name:   "rejects_tiny_id_42",
+			out:    `<long name="user_id" value="42" />`,
+			wantOK: false,
+		},
+		{
+			name:   "rejects_boundary_1000",
+			out:    `<long name="user_id" value="1000" />`,
+			wantOK: false,
+		},
+		{
+			name:   "rejects_non_numeric",
+			out:    `{"userId": "notanumber"}`,
+			wantOK: false,
+		},
+		{
+			name:   "rejects_empty_and_nonzero_rc",
+			rc:     1,
+			out:    "",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRootRunner{rc: tc.rc, out: tc.out}
+			ext := presence.NewCookieExtractor(&android.Controller{Runner: runner})
+			before := time.Now()
+			gotID, gotOK := ext.ExtractUserIDFromAppData("com.roblox.client")
+			if gotOK != tc.wantOK || gotID != tc.wantID {
+				t.Fatalf("got (%d, %v), want (%d, %v)", gotID, gotOK, tc.wantID, tc.wantOK)
+			}
+			if !runner.hasDL || runner.deadline.Sub(before) > 4*time.Second+200*time.Millisecond {
+				t.Fatalf("expected context timeout <= 4s, hasDL=%v delta=%v", runner.hasDL, runner.deadline.Sub(before))
+			}
+		})
 	}
 }

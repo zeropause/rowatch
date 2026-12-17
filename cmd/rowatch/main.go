@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/zeropause/rowatch/internal/android"
 	"github.com/zeropause/rowatch/internal/config"
@@ -22,18 +23,6 @@ import (
 )
 
 func setupLogger(logDir, level string) (*os.File, error) {
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
-		return nil, err
-	}
-	logPath := filepath.Join(logDir, "rowatch.log")
-	// Rotate if > 5MB
-	if info, err := os.Stat(logPath); err == nil && info.Size() >= 5*1024*1024 {
-		_ = os.Rename(logPath, logPath+".1")
-	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
 	lvl := slog.LevelInfo
 	switch strings.ToUpper(strings.TrimSpace(level)) {
 	case "DEBUG":
@@ -43,9 +32,38 @@ func setupLogger(logDir, level string) (*os.File, error) {
 	case "ERROR":
 		lvl = slog.LevelError
 	}
-	h := slog.NewTextHandler(io.MultiWriter(os.Stdout, f), &slog.HandlerOptions{Level: lvl})
-	slog.SetDefault(slog.New(h))
-	return f, nil
+	opts := &slog.HandlerOptions{
+		Level: lvl,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+				return slog.String(slog.TimeKey, a.Value.Time().Format(time.DateTime))
+			}
+			return a
+		},
+	}
+
+	var out io.Writer = os.Stdout
+	var logFile *os.File
+	var openErr error
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		openErr = err
+	} else {
+		logPath := filepath.Join(logDir, "rowatch.log")
+		// Rotate if > 5MB
+		if info, err := os.Stat(logPath); err == nil && info.Size() >= 5*1024*1024 {
+			_ = os.Rename(logPath, logPath+".1")
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			openErr = err
+		} else {
+			out = io.MultiWriter(os.Stdout, f)
+			logFile = f
+		}
+	}
+
+	slog.SetDefault(slog.New(slog.NewTextHandler(out, opts)))
+	return logFile, openErr
 }
 
 func acquirePIDLock(pidPath string) (func(), bool) {
@@ -133,6 +151,8 @@ func main() {
 	logFile, err := setupLogger(cfg.LogDir, *logLevelFlag)
 	if err == nil {
 		defer logFile.Close()
+	} else {
+		slog.Warn("Could not open log file; logging to stdout only", "dir", cfg.LogDir, "error", err)
 	}
 
 	releasePID, ok := acquirePIDLock(pidPath)
@@ -141,7 +161,8 @@ func main() {
 	}
 	defer releasePID()
 
-	slog.Info("Starting RoWatch (native Go)", "device", cfg.DeviceName, "instances", len(cfg.Instances))
+	slog.Info("Starting RoWatch (native Go)", "pid", os.Getpid())
+	slog.Info("Loaded config", "path", cfgPath, "device", cfg.DeviceName, "instances", len(cfg.Instances), "log_dir", cfg.LogDir)
 
 	ctrl := android.NewController()
 	cookieExt := presence.NewCookieExtractor(ctrl)
@@ -173,10 +194,14 @@ func main() {
 		slog.Warn("TELEGRAM_BOT_TOKEN is empty; running in headless watchdog-only mode")
 	}
 
+	slog.Info("Starting watchdog loop", "instances", len(cfg.Instances))
 	wd.Start()
 	if bot != nil {
+		slog.Info("Connecting to Telegram bot...")
 		bot.Start()
 	}
+
+	slog.Info("RoWatch is running. Press Ctrl+C to stop.")
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

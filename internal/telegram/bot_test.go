@@ -2,9 +2,13 @@ package telegram_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zeropause/rowatch/internal/android"
 	"github.com/zeropause/rowatch/internal/config"
@@ -23,12 +27,20 @@ type fakeSender struct {
 	editPhotoRes   telegram.EditResult
 	editCapRes     telegram.EditResult
 	nextPhotoID    int64
+	disabled       bool
+	apiCallCtxFn   func(ctx context.Context, method string, payload map[string]any) (telegram.TGAPIResponse, telegram.EditResult)
 }
 
-func (f *fakeSender) Enabled() bool               { return true }
+func (f *fakeSender) Enabled() bool               { return !f.disabled }
 func (f *fakeSender) ChatID() int64               { return 999 }
 func (f *fakeSender) GetMe() (string, int64, bool) { return "rowatch_bot", 1, true }
-func (f *fakeSender) APICall(_ string, _ map[string]any) (telegram.TGAPIResponse, telegram.EditResult) {
+func (f *fakeSender) APICall(method string, payload map[string]any) (telegram.TGAPIResponse, telegram.EditResult) {
+	return f.APICallContext(context.Background(), method, payload)
+}
+func (f *fakeSender) APICallContext(ctx context.Context, method string, payload map[string]any) (telegram.TGAPIResponse, telegram.EditResult) {
+	if f.apiCallCtxFn != nil {
+		return f.apiCallCtxFn(ctx, method, payload)
+	}
 	return telegram.TGAPIResponse{OK: true}, telegram.EditResult{OK: true}
 }
 func (f *fakeSender) SendMessage(_ string, _ int64, _ map[string]any) (int64, bool) {
@@ -122,5 +134,103 @@ func TestSinglePersistentPanelNeverDuplicatesOnTransientFailure(t *testing.T) {
 	id3 := bot.EnsurePanelMessage(false, true)
 	if id3 != 5002 || sender.sendPhotoCalls != 2 {
 		t.Fatalf("expected recreate to 5002 on permanent gone, got id=%d sendPhoto=%d", id3, sender.sendPhotoCalls)
+	}
+}
+
+func TestStopCancelsLongPollImmediately(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultAppConfig()
+	cfg.DeviceName = "R1-STOP"
+	cfg.Telegram.BotToken = "123:FAKE"
+	cfg.Telegram.ChatID = 999
+
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	ctrl := &android.Controller{Runner: &shotRunner{}}
+	wd := watchdog.NewManager(cfg, ctrl, nil, nil, nil, nil)
+
+	pollStarted := make(chan struct{}, 1)
+	sender := &fakeSender{
+		disabled: true, // skip initial EnsurePanelMessage goroutine
+		apiCallCtxFn: func(ctx context.Context, method string, _ map[string]any) (telegram.TGAPIResponse, telegram.EditResult) {
+			if method == "getUpdates" {
+				select {
+				case pollStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return telegram.TGAPIResponse{}, telegram.EditResult{Error: ctx.Err().Error()}
+			}
+			return telegram.TGAPIResponse{OK: true}, telegram.EditResult{OK: true}
+		},
+	}
+
+	bot := telegram.NewBot(cfg, ctrl, wd, store, sender)
+	bot.Start()
+
+	select {
+	case <-pollStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for getUpdates poll to start")
+	}
+
+	t0 := time.Now()
+	bot.Stop()
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() took %v, expected immediate exit (<500ms)", elapsed)
+	}
+	// Idempotent second Stop() must not panic.
+	bot.Stop()
+}
+
+func TestNotifierStopCancelsInFlightHTTPLongPoll(t *testing.T) {
+	pollHit := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"username":"rowatch_bot"}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/getUpdates") {
+			select {
+			case pollHit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	dir := t.TempDir()
+	cfg := config.DefaultAppConfig()
+	cfg.DeviceName = "R1-HTTP"
+	cfg.Telegram.BotToken = "123:FAKE"
+	cfg.Telegram.ChatID = 0 // keeps Enabled()==false so no panel sync during shutdown test
+
+	notifier := telegram.NewNotifier(cfg)
+	notifier.SetAPIBaseForTest(srv.URL + "/bot%s/%s")
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	ctrl := &android.Controller{Runner: &shotRunner{}}
+	wd := watchdog.NewManager(cfg, ctrl, nil, nil, nil, nil)
+
+	bot := telegram.NewBot(cfg, ctrl, wd, store, notifier)
+	bot.Start()
+
+	select {
+	case <-pollHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP getUpdates request")
+	}
+
+	t0 := time.Now()
+	bot.Stop()
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() took %v on in-flight HTTP long-poll, expected <500ms", elapsed)
 	}
 }

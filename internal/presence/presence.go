@@ -156,7 +156,7 @@ func (e *CookieExtractor) ExtractUserIDFromAppData(pkg string) (int64, bool) {
 		return 0, false
 	}
 	qPkg := android.ShellQuote(pkg)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	cmd := fmt.Sprintf(
 		"grep -rhiE 'user_?id' /data/data/%s/shared_prefs/ 2>/dev/null | head -n 30; "+
@@ -168,10 +168,12 @@ func (e *CookieExtractor) ExtractUserIDFromAppData(pkg string) (int64, bool) {
 		return 0, false
 	}
 	for _, re := range []*regexp.Regexp{reXMLUserID, reXMLStrUID, reJSONUserID} {
-		if m := re.FindStringSubmatch(out); len(m) == 2 {
-			if uid, err := strconv.ParseInt(m[1], 10, 64); err == nil && uid > 1000 {
-				slog.Info("Auto-discovered Roblox userId from app data", "pkg", pkg, "user_id", uid)
-				return uid, true
+		for _, m := range re.FindAllStringSubmatch(out, -1) {
+			if len(m) == 2 {
+				if uid, err := strconv.ParseInt(m[1], 10, 64); err == nil && uid > 1000 {
+					slog.Info("Auto-discovered Roblox userId from app data", "pkg", pkg, "user_id", uid)
+					return uid, true
+				}
 			}
 		}
 	}
@@ -191,16 +193,16 @@ type Client struct {
 func NewClient() *Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
+			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		MaxIdleConns:        10,
 		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
 	}
 	return &Client{
 		httpClient: &http.Client{
-			Timeout:   15 * time.Second,
+			Timeout:   10 * time.Second,
 			Transport: transport,
 		},
 		authURL:     "https://users.roblox.com/v1/users/authenticated",

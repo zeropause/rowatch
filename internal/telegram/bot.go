@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -302,6 +303,10 @@ type TGAPIResponse struct {
 }
 
 func (n *Notifier) APICall(method string, payload map[string]any) (TGAPIResponse, EditResult) {
+	return n.APICallContext(context.Background(), method, payload)
+}
+
+func (n *Notifier) APICallContext(ctx context.Context, method string, payload map[string]any) (TGAPIResponse, EditResult) {
 	var out TGAPIResponse
 	if n.Token() == "" {
 		return out, EditResult{Error: "missing bot token"}
@@ -309,7 +314,7 @@ func (n *Notifier) APICall(method string, payload map[string]any) (TGAPIResponse
 
 	bodyBytes, _ := json.Marshal(payload)
 	url := fmt.Sprintf(n.apiBase, n.Token(), method)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return out, EditResult{Error: err.Error()}
 	}
@@ -351,7 +356,7 @@ func (n *Notifier) APICall(method string, payload map[string]any) (TGAPIResponse
 		if payload != nil {
 			payload["chat_id"] = out.Parameters.MigrateToChatID
 		}
-		return n.APICall(method, payload)
+		return n.APICallContext(ctx, method, payload)
 	}
 	if method != "getUpdates" {
 		slog.Warn("Telegram API error", "method", method, "desc", out.Description)
@@ -376,7 +381,9 @@ func (n *Notifier) DeleteMessage(msgID int64, chatID int64) {
 }
 
 func (n *Notifier) GetMe() (string, int64, bool) {
-	res, er := n.APICall("getMe", map[string]any{})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, er := n.APICallContext(ctx, "getMe", map[string]any{})
 	if !er.OK {
 		return "", 0, false
 	}
@@ -610,6 +617,7 @@ type BotPanelSender interface {
 	ChatID() int64
 	GetMe() (string, int64, bool)
 	APICall(method string, payload map[string]any) (TGAPIResponse, EditResult)
+	APICallContext(ctx context.Context, method string, payload map[string]any) (TGAPIResponse, EditResult)
 	SendMessage(text string, chatID int64, kb map[string]any) (int64, bool)
 	DeleteMessage(msgID int64, chatID int64)
 	EditMessage(msgID int64, text string, chatID int64, kb map[string]any) EditResult
@@ -627,13 +635,16 @@ type Bot struct {
 	store    *state.Store
 	sender   BotPanelSender
 
-	panelMu   sync.Mutex
-	eventsMu  sync.Mutex
-	events    []string
-	refreshCh chan struct{}
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
-	offset    int64
+	panelMu     sync.Mutex
+	eventsMu    sync.Mutex
+	events      []string
+	refreshCh   chan struct{}
+	stopCh      chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stopOnce    sync.Once
+	wg          sync.WaitGroup
+	offset      int64
 	lastRefresh time.Time
 }
 
@@ -704,6 +715,7 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 
 	b.panelMu.Lock()
 	defer b.panelMu.Unlock()
+	start := time.Now()
 
 	var shot string
 	var metrics android.SystemMetrics
@@ -741,19 +753,28 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 			if hasShot {
 				res := b.sender.EditPhotoPanel(saved.MessageID, shot, caption, 0, kb)
 				if res.OK {
+					slog.Info("Panel updated in-place", "msg_id", saved.MessageID, "mode", "photo", "ms", time.Since(start).Milliseconds())
 					return saved.MessageID
 				}
 				if !res.PermanentGone {
 					slog.Warn("editMessageMedia failed transiently; falling back to editMessageCaption", "msg_id", saved.MessageID, "err", res.Error)
 					capRes := b.sender.EditCaption(saved.MessageID, caption, 0, kb)
-					if capRes.OK || !capRes.PermanentGone {
+					if capRes.OK {
+						slog.Info("Panel updated in-place", "msg_id", saved.MessageID, "mode", "caption_fallback", "ms", time.Since(start).Milliseconds())
+						return saved.MessageID
+					}
+					if !capRes.PermanentGone {
 						return saved.MessageID
 					}
 				}
 				slog.Warn("Saved photo panel permanently gone; recreating", "msg_id", saved.MessageID)
 			} else {
 				capRes := b.sender.EditCaption(saved.MessageID, caption, 0, kb)
-				if capRes.OK || !capRes.PermanentGone {
+				if capRes.OK {
+					slog.Info("Panel updated in-place", "msg_id", saved.MessageID, "mode", "caption", "ms", time.Since(start).Milliseconds())
+					return saved.MessageID
+				}
+				if !capRes.PermanentGone {
 					return saved.MessageID
 				}
 				slog.Warn("Saved photo panel permanently gone; recreating", "msg_id", saved.MessageID)
@@ -769,11 +790,16 @@ func (b *Bot) EnsurePanelMessage(forceNew, withScreenshot bool) int64 {
 						MessageID: newID,
 						IsPhoto:   true,
 					})
+					slog.Info("Upgraded text panel to photo panel", "old_msg_id", saved.MessageID, "msg_id", newID, "ms", time.Since(start).Milliseconds())
 					return newID
 				}
 			}
 			res := b.sender.EditMessage(saved.MessageID, caption, 0, kb)
-			if res.OK || !res.PermanentGone {
+			if res.OK {
+				slog.Info("Panel updated in-place", "msg_id", saved.MessageID, "mode", "text", "ms", time.Since(start).Milliseconds())
+				return saved.MessageID
+			}
+			if !res.PermanentGone {
 				return saved.MessageID
 			}
 			slog.Warn("Saved text panel permanently gone; recreating", "msg_id", saved.MessageID)
@@ -986,22 +1012,29 @@ func (b *Bot) pollLoop() {
 	backoff := 3 * time.Second
 	for {
 		select {
+		case <-b.ctx.Done():
+			return
 		case <-b.stopCh:
 			return
 		default:
 		}
 
-		res, er := b.sender.APICall("getUpdates", map[string]any{
+		res, er := b.sender.APICallContext(b.ctx, "getUpdates", map[string]any{
 			"offset":          b.offset,
 			"timeout":         25,
 			"allowed_updates": []string{"message", "callback_query"},
 		})
 		if !er.OK {
+			if b.ctx.Err() != nil {
+				return
+			}
 			wait := backoff
 			if er.RetryAfterSec > 0 {
 				wait = time.Duration(er.RetryAfterSec) * time.Second
 			}
 			select {
+			case <-b.ctx.Done():
+				return
 			case <-b.stopCh:
 				return
 			case <-time.After(wait):
@@ -1068,6 +1101,7 @@ func (b *Bot) Start() {
 	} else {
 		slog.Warn("Telegram getMe failed; will keep retrying in background")
 	}
+	b.ctx, b.cancel = context.WithCancel(context.Background())
 	b.stopCh = make(chan struct{})
 	b.wg.Add(2)
 	go b.pollLoop()
@@ -1082,8 +1116,13 @@ func (b *Bot) Start() {
 }
 
 func (b *Bot) Stop() {
-	if b.stopCh != nil {
-		close(b.stopCh)
-	}
+	b.stopOnce.Do(func() {
+		if b.cancel != nil {
+			b.cancel()
+		}
+		if b.stopCh != nil {
+			close(b.stopCh)
+		}
+	})
 	b.wg.Wait()
 }
