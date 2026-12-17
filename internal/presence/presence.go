@@ -117,28 +117,42 @@ func (e *CookieExtractor) ExtractCookie(pkg string) string {
 	return ""
 }
 
+// parseCookieRow splits a "value<US>hex_encrypted" SQLite output row safely.
+// Note: .ROBLOSECURITY contains '|' characters (_|WARNING:...|_...), so we must NEVER split on '|'.
+func parseCookieRow(raw string) (val string, encrypted bool) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return "", false
+	}
+	parts := strings.SplitN(line, "\x1f", 2)
+	val = strings.TrimSpace(parts[0])
+	if val != "" {
+		return val, false
+	}
+	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+		return "", true
+	}
+	return "", false
+}
+
 // ParseCookieFromSQLite reads .ROBLOSECURITY from a SQLite Cookies file using sqlite3 CLI.
 func ParseCookieFromSQLite(dbPath string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sqlite3", "-readonly", dbPath,
-		"SELECT value || '|' || hex(encrypted_value) FROM cookies WHERE name = '.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' ORDER BY last_access_utc DESC LIMIT 1;",
+		"SELECT COALESCE(value, '') || char(31) || hex(COALESCE(encrypted_value, '')) FROM cookies WHERE name = '.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' ORDER BY last_access_utc DESC LIMIT 1;",
 	)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
-	line := strings.TrimSpace(string(out))
-	if line == "" {
-		return ""
-	}
-	parts := strings.SplitN(line, "|", 2)
-	val := strings.TrimSpace(parts[0])
+	val, encrypted := parseCookieRow(string(out))
 	if val != "" {
+		slog.Info("Extracted .ROBLOSECURITY cookie from WebView DB", "len", len(val))
 		return val
 	}
-	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-		slog.Warn("Found encrypted .ROBLOSECURITY in WebView DB; set manual 'user_id' or 'cookie' in config.json")
+	if encrypted {
+		slog.Warn("Found encrypted .ROBLOSECURITY in WebView DB; set manual 'cookie' in config.json")
 	}
 	return ""
 }
