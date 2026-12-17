@@ -59,6 +59,38 @@ func TestClientPresenceAndAuthRefresh(t *testing.T) {
 	}
 }
 
+func TestClientPresenceCSRFRetryOn403(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("x-csrf-token") != "fresh-csrf-123" {
+			w.Header().Set("x-csrf-token", "fresh-csrf-123")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"userPresences": []map[string]any{
+				{"userId": 1001, "userPresenceType": 2, "lastLocation": "InGame"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := presence.NewClient()
+	c.SetEndpointsForTest(srv.URL+"/auth", srv.URL+"/presence")
+
+	res := c.GetPresences([]int64{1001}, "VALID_COOKIE")
+	if res[1001].PresenceType != presence.PresenceInGame {
+		t.Fatalf("expected PresenceInGame after CSRF retry, got %+v", res[1001])
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 HTTP calls (403 CSRF + 200 retry), got %d", calls)
+	}
+	if c.CookieRefreshNeeded() {
+		t.Fatal("expected CookieRefreshNeeded=false after successful CSRF retry")
+	}
+}
+
 type fakeRootRunner struct {
 	rc       int
 	out      string

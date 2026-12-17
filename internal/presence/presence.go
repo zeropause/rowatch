@@ -188,6 +188,7 @@ type Client struct {
 	mu                  sync.Mutex
 	rateLimitUntil      time.Time
 	cookieRefreshNeeded bool
+	csrfToken           string
 }
 
 func NewClient() *Client {
@@ -325,28 +326,52 @@ func (c *Client) GetPresences(userIDs []int64, cookie string) map[int64]Result {
 	}
 
 	payloadBytes, _ := json.Marshal(map[string]any{"userIds": userIDs})
-	req, err := http.NewRequest(http.MethodPost, c.presenceURL, bytes.NewReader(payloadBytes))
-	if err != nil {
-		for _, uid := range userIDs {
-			out[uid] = Result{UserID: uid, PresenceType: PresenceUnknown, Error: err.Error()}
-		}
-		return out
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if cookie != "" {
-		req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
-	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		for _, uid := range userIDs {
-			out[uid] = Result{UserID: uid, PresenceType: PresenceUnknown, Error: err.Error()}
+	var resp *http.Response
+	var body []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, c.presenceURL, bytes.NewReader(payloadBytes))
+		if err != nil {
+			for _, uid := range userIDs {
+				out[uid] = Result{UserID: uid, PresenceType: PresenceUnknown, Error: err.Error()}
+			}
+			return out
 		}
-		return out
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if cookie != "" {
+			req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
+			c.mu.Lock()
+			tok := c.csrfToken
+			c.mu.Unlock()
+			if tok != "" {
+				req.Header.Set("x-csrf-token", tok)
+			}
+		}
+
+		r, err := c.httpClient.Do(req)
+		if err != nil {
+			for _, uid := range userIDs {
+				out[uid] = Result{UserID: uid, PresenceType: PresenceUnknown, Error: err.Error()}
+			}
+			return out
+		}
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		_ = r.Body.Close()
+		resp = r
+		body = b
+
+		// Roblox POST endpoints return 403 + x-csrf-token header on first call or token rotation.
+		if resp.StatusCode == http.StatusForbidden && attempt == 0 {
+			if newCSRF := strings.TrimSpace(resp.Header.Get("x-csrf-token")); newCSRF != "" {
+				c.mu.Lock()
+				c.csrfToken = newCSRF
+				c.mu.Unlock()
+				continue
+			}
+		}
+		break
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		d := parseRetryAfter(resp.Header.Get("Retry-After"))
@@ -359,6 +384,7 @@ func (c *Client) GetPresences(userIDs []int64, cookie string) map[int64]Result {
 		return out
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		slog.Warn("Roblox Presence API auth error", "status", resp.StatusCode, "has_cookie", cookie != "")
 		if cookie != "" {
 			c.mu.Lock()
 			c.cookieRefreshNeeded = true
