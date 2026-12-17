@@ -158,17 +158,9 @@ func TestWatchdogNetworkOutageThenImmediateReconnectOnRecovery(t *testing.T) {
 	}
 }
 
-func TestWatchdogExpiredCookieFallsBackToUnauthenticatedPresence(t *testing.T) {
+func TestWatchdogExpiredCookieSwitchesToLocalLogWatchdog(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Cookie") != "" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"userPresences": []map[string]any{
-				{"userId": 1001, "userPresenceType": 0, "lastLocation": "Offline"},
-			},
-		})
+		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 
@@ -185,12 +177,13 @@ func TestWatchdogExpiredCookieFallsBackToUnauthenticatedPresence(t *testing.T) {
 	cfg.Watchdog.PostLaunchWaitSec = 0
 	cfg.Watchdog.LaunchGracePeriodSec = 0
 	cfg.Watchdog.ExtractCookiesFromRoot = false
-	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1", UserID: &uid, Cookie: "EXPIRED"}}
+	cfg.Instances = []config.InstanceConfig{{Package: "com.roblox.client", Label: "R1", UserID: &uid, Cookie: "HBA_BOUND"}}
 
 	mgr := watchdog.NewManager(cfg, ctrl, pres, nil, nil, nil)
 	mgr.CheckOnce()
-	if runner.launched.Load() != 1 {
-		t.Fatalf("expected fallback to unauthenticated presence to detect OFFLINE and reconnect, got %d launches", runner.launched.Load())
+	st, _ := mgr.GetState("com.roblox.client")
+	if st.Status != watchdog.StatusHealthy || runner.launched.Load() != 0 {
+		t.Fatalf("expected clean fallback to local watchdog without spurious reconnect, got status=%s launches=%d", st.Status, runner.launched.Load())
 	}
 }
 

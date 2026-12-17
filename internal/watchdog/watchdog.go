@@ -79,6 +79,8 @@ type Manager struct {
 	order                  []string
 	cookies                map[string]string
 	lastCookieTry          map[string]int64
+	lastAuthWarnTS         int64
+	cookieRejected         bool
 	instLocks              map[string]*sync.Mutex
 	launchLock             sync.Mutex
 	pausedAll              bool
@@ -383,7 +385,7 @@ func (m *Manager) CheckOnce() {
 	networkError := false
 	rateLimited := false
 
-	if m.cfg.Watchdog.UsePresenceAPI && len(userIDs) > 0 && m.presenceClient != nil {
+	if m.cfg.Watchdog.UsePresenceAPI && len(userIDs) > 0 && m.presenceClient != nil && !m.isCookieRejected() {
 		presences = m.presenceClient.GetPresences(userIDs, firstCookie)
 		if m.presenceClient.CookieRefreshNeeded() {
 			if m.cfg.Watchdog.ExtractCookiesFromRoot {
@@ -402,10 +404,21 @@ func (m *Manager) CheckOnce() {
 			m.mu.RUnlock()
 			if newCookie != "" && newCookie != firstCookie {
 				presences = m.presenceClient.GetPresences(userIDs, newCookie)
-			} else if firstCookie != "" {
-				// Fallback to public unauthenticated Presence API so Offline/Online/InGame still works
-				slog.Warn("Roblox cookie rejected (401/403); falling back to unauthenticated Presence API")
-				presences = m.presenceClient.GetPresences(userIDs, "")
+				if !m.presenceClient.CookieRefreshNeeded() {
+					m.setCookieRejected(false)
+				}
+			}
+			if m.presenceClient.CookieRefreshNeeded() {
+				m.setCookieRejected(true)
+				m.mu.Lock()
+				shouldWarn := now-m.lastAuthWarnTS >= 300
+				if shouldWarn {
+					m.lastAuthWarnTS = now
+				}
+				m.mu.Unlock()
+				if shouldWarn {
+					slog.Warn("Roblox cookie rejected (401 — likely Android HBA-bound); switching to local Roblox log + network outage watchdog (paste a browser .ROBLOSECURITY cookie in config.json to re-enable Presence API)")
+				}
 			}
 		}
 
@@ -429,8 +442,8 @@ func (m *Manager) CheckOnce() {
 			networkError = false
 			rateLimited = false
 		}
-	} else if m.cfg.Watchdog.UsePresenceAPI && len(userIDs) == 0 && m.presenceClient != nil {
-		// No user_id/cookie available yet; probe internet reachability directly so we still
+	} else if m.cfg.Watchdog.UsePresenceAPI && (len(userIDs) == 0 || m.isCookieRejected()) && m.presenceClient != nil {
+		// No usable cookie/user_id; probe internet reachability directly so we still
 		// detect internet outages and reconnect Roblox (Error 277) once internet returns.
 		if m.netProbeFn != nil && !m.netProbeFn() {
 			networkError = true
@@ -501,7 +514,19 @@ func (m *Manager) CheckOnce() {
 		if !st.ProcessAlive {
 			failReason = "Android process not running"
 			immediateReconnect = true
-		} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID != nil {
+		} else {
+			// Layer 1.5: Local Roblox app log disconnect/kick detection (works without cookie / HBA!)
+			lastLaunch := st.LastLaunchTS
+			m.mu.Unlock()
+			logDisc, logSnippet := m.android.CheckRobloxLogDisconnected(t.inst.Package, lastLaunch)
+			m.mu.Lock()
+			if logDisc {
+				failReason = "Roblox disconnected/kicked (" + logSnippet + ")"
+				immediateReconnect = true
+			}
+		}
+
+		if failReason == "" && m.cfg.Watchdog.UsePresenceAPI && st.UserID != nil && !m.cookieRejected {
 			if pr, ok := presences[*st.UserID]; ok {
 				prevPresence := st.PresenceType
 				if pr.PresenceType != presence.PresenceUnknown {
@@ -549,13 +574,13 @@ func (m *Manager) CheckOnce() {
 					}
 				}
 			}
-		} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID == nil {
+		} else if failReason == "" && m.cfg.Watchdog.UsePresenceAPI && (st.UserID == nil || m.cookieRejected) {
 			if pendingOutage {
-				failReason = "Network recovered (no user_id to verify in-game)"
+				failReason = "Network recovered (reconnecting after outage)"
 				immediateReconnect = true
-			} else if !m.noUserIDWarned[t.inst.Package] {
+			} else if st.UserID == nil && !m.noUserIDWarned[t.inst.Package] {
 				m.noUserIDWarned[t.inst.Package] = true
-				slog.Warn("Presence API enabled but user_id/cookie unavailable; set 'user_id' in config.json", "pkg", t.inst.Package)
+				slog.Warn("Presence API enabled but user_id/cookie unavailable; using local log + network watchdog", "pkg", t.inst.Package)
 			}
 		}
 
@@ -571,8 +596,10 @@ func (m *Manager) CheckOnce() {
 			st.ConsecutiveFailures = 0
 			st.Status = StatusHealthy
 			st.LastHealthyTS = now
-			if m.cfg.Watchdog.UsePresenceAPI && st.UserID == nil && m.presenceClient != nil {
-				st.LastError = "PID OK (set user_id in config.json for Presence check)"
+			if m.cfg.Watchdog.UsePresenceAPI && m.cookieRejected && m.presenceClient != nil {
+				st.LastError = "Local watchdog active (PID + logs; HBA cookie 401)"
+			} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID == nil && m.presenceClient != nil {
+				st.LastError = "Local watchdog active (PID + logs)"
 			} else {
 				st.LastError = ""
 			}
@@ -769,6 +796,18 @@ func (m *Manager) GetStates() []InstanceState {
 		}
 	}
 	return out
+}
+
+func (m *Manager) isCookieRejected() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cookieRejected
+}
+
+func (m *Manager) setCookieRejected(v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cookieRejected = v
 }
 
 // defaultNetProbe performs a lightweight TCP connectivity check to Roblox/Cloudflare.

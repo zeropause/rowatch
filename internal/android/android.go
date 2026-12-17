@@ -537,6 +537,85 @@ func (c *Controller) GetSystemMetrics() SystemMetrics {
 	return m
 }
 
+// CheckRobloxLogDisconnected inspects the newest Roblox app log file via root to detect
+// in-game disconnects/kicks (Error 267/273/277/278/279, RakNet disconnect, leaveUGCGameInternal)
+// without needing a Roblox API cookie (works even when .ROBLOSECURITY is HBA-bound on Android).
+func (c *Controller) CheckRobloxLogDisconnected(pkg string, sinceTS int64) (bool, string) {
+	r := c.runner()
+	qPkg := ShellQuote(pkg)
+	cmd := fmt.Sprintf(
+		"f=$(ls -t /data/data/%s/files/appData/logs/*.log /sdcard/Android/data/%s/files/appData/logs/*.log 2>/dev/null | head -n 1); "+
+			"if [ -n \"$f\" ]; then "+
+			"mt=$(stat -c %%Y \"$f\" 2>/dev/null || echo 0); "+
+			"echo \"MTIME=$mt\"; "+
+			"tail -n 300 \"$f\" 2>/dev/null | grep -niE 'Connection accepted from|Udmux|Replicator created|startGameInternal|ID_CONNECTION_LOST|ID_DISCONNECTION_NOTIFICATION|Connection lost|RakNet disconnecting|leaveUGCGameInternal|You were kicked|Same account launched|Error.?[Cc]ode[:= ]*(267|268|273|277|278|279)|Lost connection|showErrorPrompt|OnErrorPrompt' | tail -n 20; "+
+			"fi",
+		qPkg, qPkg,
+	)
+	rc, out, _ := runRootT(r, 4*time.Second, cmd)
+	if rc != 0 && strings.TrimSpace(out) == "" {
+		return false, ""
+	}
+	return ParseRobloxLogDisconnect(out, sinceTS)
+}
+
+// ParseRobloxLogDisconnect determines whether the latest matching event in Roblox log output
+// is a disconnect/kick after the last join event (and after sinceTS).
+func ParseRobloxLogDisconnect(out string, sinceTS int64) (bool, string) {
+	var mtime int64
+	lastEvent := ""
+	lastIsDisconnect := false
+
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "MTIME=") {
+			if v, err := strconv.ParseInt(strings.TrimPrefix(line, "MTIME="), 10, 64); err == nil {
+				mtime = v
+			}
+			continue
+		}
+		low := strings.ToLower(line)
+		isJoin := strings.Contains(low, "connection accepted from") ||
+			strings.Contains(low, "udmux") ||
+			strings.Contains(low, "replicator created") ||
+			strings.Contains(low, "startgameinternal")
+		isDisc := strings.Contains(low, "id_connection_lost") ||
+			strings.Contains(low, "id_disconnection_notification") ||
+			strings.Contains(low, "connection lost") ||
+			strings.Contains(low, "raknet disconnecting") ||
+			strings.Contains(low, "leaveugcgameinternal") ||
+			strings.Contains(low, "you were kicked") ||
+			strings.Contains(low, "same account launched") ||
+			strings.Contains(low, "lost connection") ||
+			strings.Contains(low, "showerrorprompt") ||
+			strings.Contains(low, "onerrorprompt") ||
+			strings.Contains(low, "error code") ||
+			strings.Contains(low, "errorcode")
+		if isJoin {
+			lastIsDisconnect = false
+			lastEvent = line
+		} else if isDisc {
+			lastIsDisconnect = true
+			lastEvent = line
+		}
+	}
+
+	if sinceTS > 0 && mtime > 0 && mtime < sinceTS-2 {
+		return false, ""
+	}
+	if lastIsDisconnect {
+		snippet := lastEvent
+		if len(snippet) > 90 {
+			snippet = snippet[len(snippet)-90:]
+		}
+		return true, snippet
+	}
+	return false, ""
+}
+
 // RebootDevice reboots the Android device via root.
 func (c *Controller) RebootDevice() bool {
 	r := c.runner()
