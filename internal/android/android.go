@@ -124,23 +124,27 @@ func runRootBytesT(r RootRunner, timeout time.Duration, cmd string) (int, []byte
 	return r.RunRootBytes(ctx, cmd)
 }
 
-// IsProcessRunning checks if pkg is alive via pidof -> ps -A -> dumpsys.
+// IsProcessRunning checks if pkg is actively running (not frozen/cached in Android's
+// LRU cache with oom_score_adj >= 900) via pidof -> /proc/<pid>/oom_score_adj.
 func (c *Controller) IsProcessRunning(pkg string) bool {
 	r := c.runner()
 	q := ShellQuote(pkg)
 
-	rc, out, _ := runRootT(r, 8*time.Second, "pidof "+q)
+	rc, out, _ := runRootT(r, 4*time.Second, fmt.Sprintf(
+		"pids=$(pidof %s 2>/dev/null); if [ -z \"$pids\" ]; then exit 1; fi; "+
+			"for p in $pids; do adj=$(cat /proc/$p/oom_score_adj 2>/dev/null || echo 0); "+
+			"if [ \"$adj\" -lt 900 ] 2>/dev/null; then echo \"$p:$adj\"; exit 0; fi; done; exit 2",
+		q,
+	))
 	if rc == 0 && strings.TrimSpace(out) != "" {
 		return true
 	}
-
-	rc2, out2, _ := runRootT(r, 10*time.Second, "ps -A -o NAME= 2>/dev/null || ps -A")
-	if rc2 == 0 && strings.Contains(out2, pkg) {
-		return true
+	if rc == 2 {
+		slog.Info("Process found only in Android cached state (oom_score_adj >= 900); treating as not running", "pkg", pkg)
+		return false
 	}
 
-	rc3, out3, _ := runRootT(r, 12*time.Second, "dumpsys activity processes "+q+" 2>/dev/null | grep -E 'ProcessRecord|pid='")
-	return rc3 == 0 && strings.Contains(out3, pkg)
+	return false
 }
 
 // ForceStop terminates pkg with 3-tier fallback.

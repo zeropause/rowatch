@@ -26,9 +26,9 @@ type wdRunner struct {
 }
 
 func (r *wdRunner) RunRoot(_ context.Context, cmd string) (int, string, string) {
-	if len(cmd) >= 5 && cmd[:5] == "pidof" {
+	if len(cmd) >= 5 && (cmd[:5] == "pidof" || cmd[:5] == "pids=") {
 		if r.alive.Load() {
-			return 0, "999\n", ""
+			return 0, "999:0\n", ""
 		}
 		return 1, "", ""
 	}
