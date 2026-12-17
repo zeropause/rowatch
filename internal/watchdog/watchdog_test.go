@@ -75,15 +75,11 @@ func TestWatchdogCheckOnceHealthyAndReconnect(t *testing.T) {
 		t.Fatalf("expected 0 launches when healthy, got %d", runner.launched.Load())
 	}
 
-	// Presence drops to ONLINE (lobby) -> after 2 failures, triggers reconnect
+	// Presence drops from IN_GAME to ONLINE (kicked/disconnected) -> reconnects immediately!
 	presType.Store(1)
 	mgr.CheckOnce()
-	if runner.launched.Load() != 0 {
-		t.Fatalf("expected 0 launches before threshold, got %d", runner.launched.Load())
-	}
-	mgr.CheckOnce()
 	if runner.launched.Load() != 1 {
-		t.Fatalf("expected 1 launch at threshold, got %d", runner.launched.Load())
+		t.Fatalf("expected immediate reconnect when dropping from IN_GAME to ONLINE, got %d", runner.launched.Load())
 	}
 }
 

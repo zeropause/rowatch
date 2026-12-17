@@ -220,6 +220,19 @@ func (m *Manager) resolveIdentity(inst config.InstanceConfig, forceRefresh bool)
 			st.UserID = &resolvedID
 			st.Username = uname
 			m.mu.Unlock()
+			return
+		}
+	}
+
+	// Fallback when .ROBLOSECURITY is encrypted (Android 12+) or unavailable:
+	// auto-discover numeric userId from Roblox shared_prefs / logs so public Presence API still works.
+	if uid == nil && m.cfg.Watchdog.ExtractCookiesFromRoot && m.cookieExt != nil {
+		if now-lastTry >= 60 || lastTry == now {
+			if discoveredID, ok := m.cookieExt.ExtractUserIDFromAppData(inst.Package); ok {
+				m.mu.Lock()
+				st.UserID = &discoveredID
+				m.mu.Unlock()
+			}
 		}
 	}
 }
@@ -401,7 +414,11 @@ func (m *Manager) CheckOnce() {
 			immediateReconnect = true
 		} else if m.cfg.Watchdog.UsePresenceAPI && st.UserID != nil {
 			if pr, ok := presences[*st.UserID]; ok {
+				prevPresence := st.PresenceType
 				if pr.PresenceType != presence.PresenceUnknown {
+					if prevPresence != pr.PresenceType {
+						slog.Info("Roblox presence changed", "label", st.Label, "from", prevPresence.String(), "to", pr.PresenceType.String())
+					}
 					st.PresenceType = pr.PresenceType
 					st.LastLocation = pr.LastLocation
 					st.PlaceID = pr.PlaceID
@@ -415,9 +432,12 @@ func (m *Manager) CheckOnce() {
 				} else if pr.PresenceType != presence.PresenceUnknown {
 					failReason = fmt.Sprintf("Presence is %s (not IN_GAME)", pr.PresenceType.String())
 					if pendingOutage {
-						// Returning from internet outage while NOT in-game -> Roblox is likely on Error 277;
-						// reconnect immediately instead of waiting fail_threshold cycles.
 						failReason = fmt.Sprintf("Not in-game (%s) after network outage", pr.PresenceType.String())
+						immediateReconnect = true
+					} else if prevPresence == presence.PresenceInGame {
+						// Was actively InGame and suddenly dropped to Offline/Online (kicked / Error 267 / 277)
+						// -> reconnect immediately on this check!
+						failReason = fmt.Sprintf("Dropped from IN_GAME to %s (kicked/disconnected)", pr.PresenceType.String())
 						immediateReconnect = true
 					}
 				} else {

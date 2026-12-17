@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,6 +141,41 @@ func ParseCookieFromSQLite(dbPath string) string {
 		slog.Warn("Found encrypted .ROBLOSECURITY in WebView DB; set manual 'user_id' or 'cookie' in config.json")
 	}
 	return ""
+}
+
+var (
+	reXMLUserID  = regexp.MustCompile(`(?i)name="[^"]*user_?id[^"]*"[^>]*value="(\d{4,15})"`)
+	reXMLStrUID  = regexp.MustCompile(`(?i)name="[^"]*user_?id[^"]*"[^>]*>(\d{4,15})<`)
+	reJSONUserID = regexp.MustCompile(`(?i)"user_?id"\s*:\s*"?(\d{4,15})"?`)
+)
+
+// ExtractUserIDFromAppData attempts to read the logged-in Roblox numeric userId from
+// plaintext shared_prefs or app logs when .ROBLOSECURITY is encrypted (e.g. Android 12+).
+func (e *CookieExtractor) ExtractUserIDFromAppData(pkg string) (int64, bool) {
+	if e.android == nil || strings.TrimSpace(pkg) == "" {
+		return 0, false
+	}
+	qPkg := android.ShellQuote(pkg)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := fmt.Sprintf(
+		"grep -rhiE 'user_?id' /data/data/%s/shared_prefs/ 2>/dev/null | head -n 30; "+
+			"ls -t /data/data/%s/files/appData/logs/*.log /sdcard/Android/data/%s/files/appData/logs/*.log 2>/dev/null | head -n 1 | xargs -r grep -hiE 'user_?id' 2>/dev/null | tail -n 20",
+		qPkg, qPkg, qPkg,
+	)
+	rc, out, _ := e.android.Runner.RunRoot(ctx, cmd)
+	if rc != 0 && strings.TrimSpace(out) == "" {
+		return 0, false
+	}
+	for _, re := range []*regexp.Regexp{reXMLUserID, reXMLStrUID, reJSONUserID} {
+		if m := re.FindStringSubmatch(out); len(m) == 2 {
+			if uid, err := strconv.ParseInt(m[1], 10, 64); err == nil && uid > 1000 {
+				slog.Info("Auto-discovered Roblox userId from app data", "pkg", pkg, "user_id", uid)
+				return uid, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // Client queries Roblox Users and Presence HTTP APIs with rate-limit & auth tracking.
